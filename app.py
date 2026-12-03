@@ -1,4 +1,4 @@
-"""SmartSort V1.5: local pywebview interface and a restricted Python bridge.
+"""SmartSort V1.5.1: local pywebview interface and a restricted Python bridge.
 
 The HTML is self-contained. Only the methods listed in main() are exposed to
 JavaScript. Model features, source reference paths, and image access allowlists
@@ -20,7 +20,7 @@ import traceback
 import uuid
 
 from PIL import Image, ImageOps
-from engine import ImageSorterEngine, ScanCancelled, VALID_EXTENSIONS, MAX_SCAN_IMAGES
+from engine import ImageSorterEngine, ScanCancelled, VALID_EXTENSIONS, MAX_SCAN_IMAGES, MIN_FAMILY_REFERENCES, VERSION
 
 BASE = Path(__file__).resolve().parent
 PAGE_SIZE = 48
@@ -92,6 +92,11 @@ class Bridge:
         self._enrollment_ready = False
         self._enrollment_error = ""
         self._candidate_faces = {}
+        self._enrollment_output = None
+        self._operation_plan = None
+        self._category_state = {"categories": [], "hide_empty": False}
+        self._people_hints = {}
+        self._runtime = {}
         self._refresh()
 
     def _read_library(self, output):
@@ -109,7 +114,7 @@ class Bridge:
             members.append({
                 "id": str(member["id"]), "name": str(member["name"]),
                 "references": int(member.get("references", 0)),
-                "active": bool(member.get("active", int(member.get("references", 0)) >= 3)),
+                "active": bool(member.get("active", int(member.get("references", 0)) >= MIN_FAMILY_REFERENCES)),
                 "preview": member.get("preview"),
             })
         member_ids = {member["id"] for member in members}
@@ -208,6 +213,8 @@ class Bridge:
             "duplicate_images": duplicate_images, "categories": dict(self.engine.categories),
             "near_duplicates": near_groups, "undo": self.engine.get_undo_status(output),
             "covers": covers, "activity": activity,
+            "category_state": self.engine.category_state(output),
+            "people_hints": self.engine.get_discovery_people_hints(output),
         }
 
     def _refresh(self, output=None):
@@ -231,6 +238,11 @@ class Bridge:
         self._undo_status = snapshot["undo"]
         self._album_covers = snapshot["covers"]
         self._activity = snapshot["activity"]
+        self._category_state = snapshot["category_state"]
+        self._people_hints = snapshot["people_hints"]
+        self._runtime = self.engine.runtime_status()
+        if self._operation_plan and self._operation_plan.get("revision") is not None:
+            self._operation_plan = None
         self._rename_plan = None
         self.revision += 1
 
@@ -251,13 +263,18 @@ class Bridge:
                 "duplicate_pending": sum(len(group["incoming"]) for group in self._duplicates),
                 "enrollment_generation": self._enrollment_generation,
                 "enrollment_ready": self._enrollment_ready,
-                "input_limit": MAX_SCAN_IMAGES,
+                "input_limit": MAX_SCAN_IMAGES, "reference_minimum": MIN_FAMILY_REFERENCES,
                 "preferences": dict(self._preferences), "undo": dict(self._undo_status),
                 "favorites": sum(item["favorite"] for item in self.items.values()),
                 "near_duplicate_groups": len(self._near_duplicates),
                 "retry_count": len(self._failed_inputs),
                 "album_covers": _public_report(self._album_covers),
                 "captioning": _public_report(self.engine.caption_status()),
+                "category_state": _public_report(self._category_state),
+                "people_hints": _public_report(self._people_hints),
+                "runtime": _public_report(self._runtime),
+                "formats": _public_report(self.engine.format_support()),
+                "operation_preview": _public_report(self._operation_plan),
                 "search": ({"query": self._search["query"], "ready": self._search["ready"],
                             "kind": self._search.get("kind", "text"),
                             "total": len(self._search["matches"]), "generation": self._search["generation"]}
@@ -321,16 +338,19 @@ class Bridge:
             self.progress = [int(done), int(total)]
             self.message = str(message)
 
-    def _start(self, work, job="operation", message="Working…"):
+    def _start(self, work, job="operation", message="Working…", after_refresh=None):
         self._guard()
+        self._operation_plan = None
         self.busy, self.error, self.job = True, "", job
         self.message, self.progress = message, [0, 0]
         self.stats = {}
         self.cancel_event = threading.Event()
 
         def run():
+            succeeded = False
             try:
                 work()
+                succeeded = True
             except ScanCancelled:
                 with self.lock:
                     self.message = "Cancelled; completed work preserved."
@@ -343,9 +363,12 @@ class Bridge:
                 with self.lock:
                     try:
                         self._refresh()
+                        if succeeded and after_refresh is not None:
+                            after_refresh()
                     except Exception as exc:
                         self.engine.logger.exception("Could not refresh the output snapshot")
                         self.error = (self.error + "\n" if self.error else "") + f"Could not refresh: {exc}"
+                        self._operation_plan = None
                     self.busy = False
                     self.job = ""
 
@@ -588,15 +611,77 @@ class Bridge:
 
             return self._start(work, "move", "Moving selected output copies…")
 
-    def category(self, name, description, remove=False):
+    def preview_category(self, operation, name, options, revision):
         with self.lock:
             self._guard()
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("Enter a category name.")
-            if remove:
-                self.engine.remove_category(name)
-            else:
-                self.engine.add_category(name, description)
+            if revision != self.revision:
+                raise ValueError("The library changed. Open the album options again.")
+            if operation not in {"create", "edit", "rename", "merge", "delete", "reset_defaults"}:
+                raise ValueError("Unknown album operation.")
+            if not isinstance(name, str) or not isinstance(options, dict):
+                raise ValueError("Check the album details.")
+            output = self.output
+
+            def work():
+                report = self.engine.preview_category_change(output, operation, name, options,
+                    cancel_event=self.cancel_event, progress_callback=self._progress)
+                public = {key: _public_report(report.get(key)) for key in
+                          ("operation", "name", "target", "count", "warnings", "changed", "destinations", "added_defaults")}
+                public["description"] = str(options.get("description") or "")
+                public["items"] = [{"name": str(item.get("name") or Path(item.get("path", "")).name)}
+                                   for item in report.get("items", [])[:100]]
+                with self.lock:
+                    self._operation_plan = {"kind": "category", "token": str(report["token"]),
+                                            "revision": None, "report": public}
+                    self.message = "Album change ready to review."
+
+            return self._start(work, "category-preview", "Preparing an album change preview…", self._finish_operation_preview)
+
+    def _finish_operation_preview(self):
+        if self._operation_plan:
+            self._operation_plan["revision"] = self.revision
+
+    def apply_operation(self, token, revision):
+        with self.lock:
+            self._guard()
+            plan = self._operation_plan
+            if (not plan or str(token) != plan["token"] or revision != self.revision or
+                    plan["revision"] != self.revision):
+                raise ValueError("This preview is out of date. Preview the change again.")
+            kind, output = plan["kind"], self.output
+
+            def work():
+                options = {"cancel_event": self.cancel_event, "progress_callback": self._progress}
+                if kind == "category":
+                    report = self.engine.apply_category_change(output, str(token), **options)
+                    if plan["report"].get("operation") == "reset_defaults" and report.get("completed"):
+                        self._preferences = self.engine.set_preferences({"categories_onboarded": True})
+                    self._completed(report, "Album change saved. Undo is available for supported changes.")
+                elif kind == "legacy":
+                    report = self.engine.import_legacy_data(str(token), **options)
+                    with self.lock:
+                        self._preferences = self.engine.get_preferences()
+                        self._search = None
+                        if report.get("output_folder"):
+                            self.output = str(report["output_folder"])
+                    self._completed(report, "Previous SmartSort data imported. A backup of current metadata was saved.")
+                elif kind == "relocate":
+                    report = self.engine.relocate_library(str(token), **options)
+                    with self.lock:
+                        self.output = str(report["output_folder"])
+                        self._preferences = self.engine.get_preferences()
+                        self._search = None
+                    self._completed(report, "Library location updated. Photo files stayed in place.")
+                else:
+                    raise ValueError("Unknown operation preview.")
+            return self._start(work, kind + "-apply", "Applying the reviewed change…")
+
+    def category_preferences(self, revision, name=None, pinned=None, hide_empty=None):
+        with self.lock:
+            self._guard()
+            if revision != self.revision:
+                raise ValueError("The library changed. Refresh the album list.")
+            self.engine.set_category_preferences(self.output, name=name, pinned=pinned, hide_empty=hide_empty)
             self._refresh()
             return self.state()
 
@@ -672,13 +757,66 @@ class Bridge:
                 raise ValueError(f"Choose at most {REFERENCE_LIMIT} reference photos at a time.")
             return self._prepare_family_references(paths, member_id)
 
-    def _prepare_family_references(self, paths, member_id=None):
+    def discovery_photos(self, group, revision, page=1):
+        """Bounded photo selection; JavaScript receives no reference/source paths."""
+        with self.lock:
+            if revision != self.revision or str(group) not in self.groups:
+                raise ValueError("This group changed. Open it again.")
+            items = [item for item in self.items.values() if item["group"] == str(group)]
+            pages = max(1, (len(items) + 23) // 24)
+            page = max(1, min(int(page), pages))
+            return {"items": [{key: item[key] for key in ("id", "name", "family")}
+                              for item in items[(page - 1) * 24:page * 24]],
+                    "page": page, "pages": pages, "total": len(items), "revision": self.revision}
+
+    def references_from_discovery(self, group, keys, revision, member_id=None):
+        with self.lock:
+            self._guard()
+            paths = self._selected_paths(keys, revision)
+            if str(group) not in self.groups or any(self.items[str(key)]["group"] != str(group) for key in keys):
+                raise ValueError("Choose photos from this discovery only.")
+            if member_id is not None:
+                self._member(member_id)
+            if len(paths) > REFERENCE_LIMIT:
+                raise ValueError(f"Choose at most {REFERENCE_LIMIT} photos for reference review.")
+            return self._prepare_family_references(paths, member_id, output=self.output)
+
+    def add_discovery_person(self, group, keys, revision, member_id):
+        with self.lock:
+            self._guard()
+            paths = self._selected_paths(keys, revision)
+            if str(group) not in self.groups or any(self.items[str(key)]["group"] != str(group) for key in keys):
+                raise ValueError("Choose photos from this discovery only.")
+            self._member(member_id)
+            output = self.output
+
+            def work():
+                report = self.engine.add_photos_to_person(output, paths, str(member_id),
+                    cancel_event=self.cancel_event, progress_callback=self._progress)
+                self._completed(report, "Added the reviewed photos to this person's album. Existing people tags were preserved.")
+            return self._start(work, "people", "Adding reviewed photos to this person…")
+
+    def analyze_people(self, group, revision):
+        with self.lock:
+            self._guard()
+            if revision != self.revision or str(group) not in self.groups:
+                raise ValueError("This group changed. Open it again.")
+            output = self.output
+
+            def work():
+                report = self.engine.analyze_discovery_people(output, str(group),
+                    cancel_event=self.cancel_event, progress_callback=self._progress)
+                self._completed(report, "Face check complete. Review who appears in the photos before naming a person.")
+            return self._start(work, "people-analysis", "Checking this discovery for faces…")
+
+    def _prepare_family_references(self, paths, member_id=None, output=None):
         """Private testable entry point; source paths cannot be supplied by JS."""
         self._guard()
         if len(paths) > REFERENCE_LIMIT:
             raise ValueError(f"Choose at most {REFERENCE_LIMIT} reference photos at a time.")
         self._enrollment_generation = uuid.uuid4().hex
         self._enrollment_member = str(member_id) if member_id is not None else None
+        self._enrollment_output = output
         self._enrollment_files, self._candidate_faces = [], {}
         self._enrollment_ready, self._enrollment_error = False, ""
 
@@ -752,18 +890,23 @@ class Bridge:
             hashes = [reference["file_hash"] for reference in references]
             if len(hashes) != len(set(hashes)):
                 raise ValueError("Choose only one face per source photo; duplicate photos count as one reference.")
-            if target is None and len(hashes) < 3:
-                raise ValueError("A new family member needs at least 3 different reference photos. Aim for 7–9.")
+            if target is None and len(hashes) < MIN_FAMILY_REFERENCES:
+                raise ValueError(f"A new person needs at least {MIN_FAMILY_REFERENCES} different approved reference photos. Add varied references later.")
             if len(references) > REFERENCE_LIMIT:
                 raise ValueError(f"A member can have at most {REFERENCE_LIMIT} references.")
+            output = self._enrollment_output
 
             def work():
                 saved = self.engine.save_family_member(name.strip(), references, member_id=target)
+                report = (self.engine.associate_approved_references(output, str(saved), hashes)
+                          if output else {})
                 with self.lock:
-                    self.message = f"Saved family references for {name.strip()}"
+                    self.stats = _public_report(report)
+                    self.message = f"Saved references for {name.strip()}" + (" and tagged the approved library photos." if output else ".")
                     self._candidate_faces, self._enrollment_files = {}, []
                     self._enrollment_generation = uuid.uuid4().hex
                     self._enrollment_member = str(saved)
+                    self._enrollment_output = None
                     self._enrollment_ready = True
 
             return self._start(work, "family-save", "Saving family references…")
@@ -818,7 +961,7 @@ class Bridge:
             if not math.isfinite(threshold) or not .35 <= threshold <= .90:
                 raise ValueError("Family match threshold must be between 0.35 and 0.90.")
             if not any(member["active"] for member in self._members):
-                raise ValueError("Add at least 3 different reference photos for one person first.")
+                raise ValueError(f"Add at least {MIN_FAMILY_REFERENCES} different approved reference photos for one person first.")
             output = self.output
             self.stats = {}
 
@@ -911,7 +1054,8 @@ class Bridge:
             self._guard()
             if not isinstance(updates, dict):
                 raise ValueError("Invalid preferences.")
-            allowed = {"theme", "density", "inspector_open", "timeline", "sort", "advanced_settings"}
+            allowed = {"theme", "density", "inspector_open", "timeline", "sort", "advanced_settings", "sidebar_mode", "sidebar_width", "inspector_width",
+                       "collapsed_sections", "focus_mode", "categories_onboarded"}
             if set(updates) - allowed:
                 raise ValueError("Change the output folder through Import photos.")
             if "advanced_settings" in updates:
@@ -1037,12 +1181,12 @@ class Bridge:
             self._guard()
             self._member(member_id)
             path = self._selected_paths([key], revision)[0]
-            return self._prepare_family_references([path], str(member_id))
+            return self._prepare_family_references([path], str(member_id), output=self.output)
 
     @staticmethod
     def _report_problems(report):
         problems = []
-        for field in ("errors", "caption_errors", "naming_errors", "cluster_errors"):
+        for field in ("errors", "caption_errors", "naming_errors", "cluster_errors", "face_discovery_errors"):
             values = report.get(field)
             if values:
                 problems.extend(values if isinstance(values, (list, tuple)) else [values])
@@ -1193,6 +1337,10 @@ class Bridge:
                 selection = list(dict.fromkeys(str(mid) for mid in ids))
                 if set(selection) - {member["id"] for member in self._members}:
                     raise ValueError("Choose people from the current family list.")
+            elif scope == "category":
+                if len(ids) != 1 or str(ids[0]) not in {row["name"] for row in self._category_state["categories"]}:
+                    raise ValueError("Choose an album from the current library.")
+                selection = str(ids[0])
             else:
                 raise ValueError("Choose photos or people to export.")
         destinations = self._dialog()
@@ -1204,7 +1352,8 @@ class Bridge:
                 raise ValueError("The library changed while choosing a destination. Select again.")
 
             def work():
-                method = self.engine.export_photos if scope == "photos" else self.engine.export_people_albums
+                method = {"photos": self.engine.export_photos, "people": self.engine.export_people_albums,
+                          "category": self.engine.export_category}[scope]
                 report = method(output, selection, destinations[0], cancel_event=self.cancel_event,
                                 progress_callback=self._progress)
                 self._completed(report, "Export finished.")
@@ -1273,6 +1422,65 @@ class Bridge:
                     self._search = None
                 self._completed(report, "Library metadata restored. Photo files stayed in place.")
             return self._start(work, "restore", "Restoring library metadata…")
+
+    def fullscreen(self):
+        """Expose only the supported native fullscreen action, never the window."""
+        with self.lock:
+            if self._closing or self._window is None:
+                raise RuntimeError("The desktop window is not available.")
+            self._window.toggle_fullscreen()
+            return True
+
+    def offline(self, operation, enabled=None):
+        with self.lock:
+            self._guard()
+            if operation == "mode":
+                if not isinstance(enabled, bool):
+                    raise ValueError("Choose whether strict offline mode is enabled.")
+                report = self.engine.set_offline_mode(enabled)
+                self._runtime = report
+                self._preferences = self.engine.get_preferences()
+                return _public_report(report)
+            if operation not in {"verify", "prepare"}:
+                raise ValueError("Unknown model setup operation.")
+
+            def work():
+                if operation == "prepare":
+                    report = self.engine.prepare_offline_models(cancel_event=self.cancel_event,
+                                                                 progress_callback=self._progress)
+                    self._completed(report, "Local model preparation finished. Check offline readiness for each model.")
+                else:
+                    report = self.engine.runtime_status(verify=True, cancel_event=self.cancel_event,
+                                                        progress_callback=self._progress)
+                    with self.lock:
+                        self.stats = _public_report(report)
+                        self.message = "Offline model verification complete."
+            return self._start(work, "models-" + operation, "Checking local model files…" if operation == "verify" else "Preparing models for offline use…")
+
+    def preview_library_change(self, kind, revision):
+        with self.lock:
+            self._guard()
+            if kind not in {"legacy", "relocate"} or revision != self.revision:
+                raise ValueError("Open the current library settings and try again.")
+            output = self.output
+        chosen = self._dialog()
+        if not chosen:
+            return False
+        with self.lock:
+            self._guard()
+            if revision != self.revision or output != self.output:
+                raise ValueError("The library changed while choosing a folder. Try again.")
+
+            def work():
+                report = (self.engine.inspect_legacy_data(chosen[0]) if kind == "legacy" else
+                          self.engine.preview_library_relocation(output, chosen[0]))
+                fields = (("name", "source", "counts", "current_counts", "replaces_existing", "warnings")
+                          if kind == "legacy" else ("old_root", "new_root", "photos_verified", "recovery_verified", "warnings"))
+                with self.lock:
+                    self._operation_plan = {"kind": kind, "token": str(report["token"]), "revision": None,
+                        "report": {key: _public_report(report.get(key)) for key in fields}}
+                    self.message = "Folder change ready to review."
+            return self._start(work, kind + "-preview", "Inspecting the selected folder…", self._finish_operation_preview)
 
     def retry_failed(self, settings):
         with self.lock:
@@ -1512,21 +1720,73 @@ HTML = r'''<!doctype html>
     .duplicate-note {display:block;margin:16px 0}
     .details h2 {font-size:15px;overflow-wrap:anywhere;margin-top:14px}
     #categoryCards {display:grid;gap:16px}
+
+    /* V1.5.1: user-controlled panels. Keep the restore button outside the sidebar. */
+    :root {--sidebar-width:228px;--inspector-width:280px}
+    .shell {--left-panel:var(--sidebar-width);grid-template-columns:var(--left-panel) minmax(0,1fr)}
+    .shell.inspector-open.inspector-active {grid-template-columns:var(--left-panel) minmax(0,1fr) var(--inspector-width)}
+    #leftSidebar {grid-column:1;grid-row:1;position:relative;min-width:0;padding-right:15px}
+    #mainContent {grid-column:2;grid-row:1}
+    #inspector {grid-column:3;grid-row:1;position:relative;min-width:0}
+    .panel-resizer {position:absolute;top:0;bottom:0;width:7px;cursor:ew-resize;touch-action:none;border:0;border-radius:0;padding:0;background:transparent;z-index:8}
+    .panel-resizer:hover,.panel-resizer:focus-visible {background:var(--accent-soft)}
+    #sidebarResize {right:0} #inspectorResize {left:0}
+    .panel-dragging,.panel-dragging * {cursor:ew-resize!important;user-select:none!important}
+    body.sidebar-compact .shell {--left-panel:68px}
+    body.sidebar-compact #leftSidebar {padding:15px 7px}
+    body.sidebar-compact #leftSidebar .label,body.sidebar-compact #leftSidebar .count,
+    body.sidebar-compact #leftSidebar h3,body.sidebar-compact .sidebar-heading,
+    body.sidebar-compact #sidebarResize {display:none}
+    body.sidebar-compact #leftSidebar .nav {justify-content:center;padding:11px 9px}
+    body.sidebar-compact .sidebar-section {display:block!important}
+    body.sidebar-hidden .shell,body.focus-mode .shell {--left-panel:0px}
+    body.sidebar-hidden #leftSidebar,body.focus-mode #leftSidebar {display:none}
+    body.focus-mode #inspector {display:none!important}
+    body.focus-mode .shell.inspector-open.inspector-active {grid-template-columns:0 minmax(0,1fr)}
+    .section-toggle {flex:1;display:flex;gap:8px;align-items:center;font-size:11px;letter-spacing:1px;text-transform:uppercase;text-align:left;color:var(--muted);padding:7px 9px!important}
+    .section-toggle .chevron {font-size:12px;width:11px;transform:rotate(90deg);transition:transform .15s}
+    .section-toggle[aria-expanded="false"] .chevron {transform:rotate(0)}
+    .layout-controls {display:flex;align-items:center;gap:4px;flex:none}
+    .layout-controls button {padding:8px}
+    .layout-options {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+    .layout-options button.active {background:var(--accent-soft);border-color:var(--accent)}
+    * {scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+    ::-webkit-scrollbar {width:8px;height:8px} ::-webkit-scrollbar-thumb {background:var(--line);border-radius:10px}
+    ::-webkit-scrollbar-thumb:hover {background:var(--muted)} ::-webkit-scrollbar-track {background:transparent}
+    .nav .label {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gallery {grid-template-columns:repeat(auto-fill,minmax(min(var(--tile),100%),1fr))}
+    @media(max-width:1100px) {header{gap:8px;padding:12px}.brand{min-width:0}.brand small{display:none}.brandmark{display:none}.brandname{font-size:19px}#start{font-size:12px;padding:10px}#undo{font-size:0}#undo::first-letter{font-size:16px}}
+    @media(max-width:900px) {main{padding:15px}.shell{--sidebar-width:190px;--inspector-width:230px}.shell.inspector-open.inspector-active{grid-template-columns:var(--left-panel) minmax(0,1fr) min(var(--inspector-width),26vw)}.brandname{font-size:17px}.searchbar{min-width:100px}header{gap:6px}.layout-controls{gap:1px}.layout-controls button{padding:7px}}
+
+    .popup-menu {position:fixed;z-index:510;padding:6px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 15px 45px #0003;min-width:225px;max-height:calc(100vh - 16px);overflow:auto}
+    .popup-menu button {display:block;width:100%;text-align:left;border:0;background:transparent;padding:10px}
+    .popup-menu button:hover {background:var(--soft)} .album-body .row {flex-wrap:wrap}
+    .review-photo-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:12px;max-height:40vh;overflow:auto;padding:3px}
+    .review-photo {position:relative;padding:8px;background:var(--soft);border:2px solid transparent;border-radius:10px;overflow:hidden;cursor:pointer}
+    .review-photo:has(input:checked) {border-color:var(--accent)} .review-photo img {display:block;width:100%;height:115px;object-fit:cover;border-radius:6px}
+    .review-photo .photo-placeholder {display:grid;place-items:center;width:100%;height:115px;background:var(--bg);border-radius:6px}
+    .review-photo input {position:absolute;top:12px;left:12px;width:18px;height:18px;accent-color:var(--accent)} .review-photo span {display:block;margin-top:7px;font-size:11px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+    .model-readiness {display:grid;gap:8px}.model-row {display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;padding:12px;border:1px solid var(--line);border-radius:10px}
+    .model-row small {grid-column:1/-1;overflow-wrap:anywhere}.ready {color:var(--good)} .storage-details {font-size:12px;overflow-wrap:anywhere;line-height:1.7;margin-top:12px}.storage-details b {display:block;margin-top:10px}
+    .face-note {margin:12px 0;color:var(--muted);font-size:12px;line-height:1.55}.discovery-card .row {flex-wrap:wrap;gap:7px}.discovery-card .row button {font-size:12px;padding:8px 10px}
+    #operationSummary p {overflow-wrap:anywhere} #operationWarnings {white-space:pre-line}
   </style>
 </head>
 <body>
   <header>
+    <div class="layout-controls"><button id="sidebarToggle" class="quiet icon" title="Hide sidebar · Ctrl+B" aria-label="Toggle navigation sidebar">☰</button><button id="focusToggle" class="quiet icon" title="Focus mode · Ctrl+Shift+F" aria-label="Toggle focus mode">▣</button></div>
     <div class="brand"><div class="brandmark"><i></i><i></i><i></i><i></i></div><div><span class="brandname">SmartSort</span><small>A LITTLE ORDER. MORE MEMORIES.</small></div></div>
     <div class="searchbar"><span class="muted">⌕</span><input id="search" placeholder="Search your photos…" aria-label="Search photos"><select id="searchMode" aria-label="Search method"><option value="semantic">Describe</option><option value="filename">Filename</option></select><button id="clearSearch" class="hidden" title="Clear search">×</button><button id="runSearch" title="Search">↵</button></div>
     <div class="spacer"></div><button id="undo" class="quiet" data-write title="Undo the most recent change">↶ Undo</button><button id="start" class="primary">＋ Organize photos</button>
   </header>
   <div class="shell" id="shell">
-    <aside>
+    <aside id="leftSidebar" aria-label="Library navigation">
+      <button id="sidebarResize" class="panel-resizer" role="separator" aria-label="Resize navigation sidebar" aria-orientation="vertical" tabindex="0"></button>
       <h3 style="margin-top:4px">Library</h3><div id="nav"></div>
-      <div class="sidebar-heading"><h3>Discover</h3></div><div id="discoveryNav"></div>
-      <div class="sidebar-heading"><h3>People</h3><button id="addFamilySidebar" data-write class="quiet" title="Add person">＋</button></div><div id="familyNav"></div><button id="managePeople" class="nav quiet"><span class="nav-icon">⋯</span><span class="label">Manage people</span></button>
-      <div class="sidebar-heading"><h3>Albums</h3><button id="addCat" data-write class="quiet" title="New album">＋</button></div><button id="albumsNav" class="nav quiet"><span class="nav-icon">▣</span><span class="label">Album overview</span></button><div id="cats"></div>
-      <div class="sidebar-footer"><button id="settingsNav" class="nav"><span class="nav-icon">⚙</span><span class="label">Settings</span></button></div>
+      <div class="sidebar-heading"><button class="section-toggle quiet" data-section="discoveries" aria-expanded="true"><span class="chevron">›</span>Discover</button></div><div id="discoverySection" class="sidebar-section"><div id="discoveryNav"></div></div>
+      <div class="sidebar-heading"><button class="section-toggle quiet" data-section="people" aria-expanded="true"><span class="chevron">›</span>People</button><button id="addFamilySidebar" data-write class="quiet" title="Add person">＋</button></div><div id="peopleSection" class="sidebar-section"><div id="familyNav"></div><button id="managePeople" class="nav quiet" title="Manage people" aria-label="Manage people"><span class="nav-icon">⋯</span><span class="label">Manage people</span></button></div>
+      <div class="sidebar-heading"><button class="section-toggle quiet" data-section="albums" aria-expanded="true"><span class="chevron">›</span>Albums</button><button id="addCat" data-write class="quiet" title="New album">＋</button></div><div id="albumsSection" class="sidebar-section"><button id="albumsNav" class="nav quiet" title="Album overview" aria-label="Album overview"><span class="nav-icon">▣</span><span class="label">Album overview</span></button><div id="cats"></div></div>
+      <div class="sidebar-footer"><button id="settingsNav" class="nav" title="Settings" aria-label="Settings"><span class="nav-icon">⚙</span><span class="label">Settings</span></button></div>
     </aside>
     <main id="mainContent">
       <div id="taskBanner" class="hidden"><div class="row"><span id="taskMessage"></span><span id="taskCount"></span><div class="spacer"></div><button id="cancel" class="quiet hidden">Stop</button><button id="retryFailed" data-write class="quiet hidden">Retry failed photos</button><button id="resumeScan" data-write class="quiet hidden">Continue</button><button id="showReport" class="quiet">Details</button></div><div id="taskProgress" class="progress hidden"><div id="bar" style="width:0%"></div></div></div>
@@ -1537,20 +1797,23 @@ HTML = r'''<!doctype html>
         <div class="toolbar"><button id="filtersToggle" class="quiet">People filters</button><button id="timelineToggle" class="quiet">▤ Timeline</button><div class="spacer"></div><select id="sort" aria-label="Sort photos"><option value="date_desc">Newest taken</option><option value="date_asc">Oldest taken</option><option value="added_desc">Recently added</option><option value="asc">Name A–Z</option><option value="desc">Name Z–A</option><option value="relevance">Relevance</option></select><select id="size" aria-label="Gallery density"><option value="140">Compact</option><option value="190" selected>Comfortable</option><option value="250">Roomy</option></select><button id="refresh" data-write class="quiet icon" title="Refresh library">↻</button></div>
         <div id="peopleFilterRow" class="people-filter-row hidden"><div class="row"><div id="peopleFilters" class="chips"></div><div class="spacer"></div><select id="peopleMatch" aria-label="People filter match"><option value="all">All selected people</option><option value="any">Any selected person</option></select><button id="clearPeopleFilters" class="quiet">Clear</button></div></div>
         <div id="selectionBar" class="selectionbar hidden"><b id="selection">0 selected</b><button id="selectAll">Select page</button><button id="clear">Clear</button><div class="spacer"></div><button id="favoriteSelected" data-write>☆ Favorite</button><button id="editPeople" data-write>People…</button><button id="move" data-write>Move…</button><button id="renameSelected" data-write>Rename…</button><button id="describeSelected" data-write>Describe</button><button id="exportSelected" data-write>Export…</button></div>
-        <div id="groupActions" class="toolbar hidden"><button id="promote" data-write>Make an album…</button><button id="merge" data-write>Combine groups…</button><button id="galleryRecluster" class="quiet">Grouping settings</button></div>
+        <div id="groupActions" class="toolbar hidden"><button id="promote" data-write>Make an album…</button><button id="groupPeople" data-write>People…</button><button id="merge" data-write>Combine groups…</button><button id="galleryRecluster" class="quiet">Grouping settings</button></div>
         <div id="gallery" class="gallery"></div>
         <div id="galleryEmpty" class="empty"><div class="empty-symbol">▧</div><h2 id="emptyTitle">Your photos, together.</h2><p id="emptyText">Bring in a folder of photos. SmartSort helps you find the people, places, and moments inside.</p><button id="emptyImport">Choose photos</button></div>
         <div class="toolbar page-controls"><button id="prev">‹ Previous</button><small id="pageLabel"></small><button id="next">Next ›</button></div>
       </section>
       <section id="discoveryPage" class="hidden"><div class="titlebar"><div><h1>Discoveries</h1><small>Related photos, with a few ideas for what to call them.</small></div><div class="spacer"></div><div class="row"><button id="refreshSuggestions" data-write>↻ Refresh names</button><button id="analyzeDiscoveries" data-write>✦ Analyze discoveries</button></div></div><p id="discoveryAnalysisNote" class="muted section">Analyze photos to find fresh descriptions, names, and connections. Suggestions are ideas you can review.</p><div id="discoveryCards" class="discovery-grid"></div><div id="discoveryPaging" class="toolbar page-controls"><button id="discoveryPrev">‹ Previous</button><small id="discoveryPageLabel"></small><button id="discoveryNext">Next ›</button></div><div id="discoveryEmpty" class="empty hidden"><div class="empty-symbol">✧</div><h2>New connections will appear here.</h2><p>Organize your photos to discover groups that do not yet have an album.</p></div></section>
-      <section id="categoryPage" class="hidden"><div class="titlebar"><div><h1>Albums</h1><small>A familiar place for every collection.</small></div><div class="spacer"></div><button id="newAlbum" data-write>＋ New album</button></div><div id="categoryCards" class="album-grid section"></div></section>
-      <section id="familyPage" class="hidden"><div class="titlebar"><div><h1>People</h1><small>Familiar faces. Shared memories.</small></div><div class="spacer"></div><button id="exportPeople" data-write>Export albums…</button><button id="addFamily" data-write>＋ Add person</button></div><div class="panel section"><div class="row"><div style="flex:1"><b>Help SmartSort recognize someone</b><p class="muted" style="margin:7px 0 0">Start with 3 different reference photos; 7–9 varied photos work better. Choose their face in each one.</p></div><button id="familyRecheck" data-write>Update people albums</button></div></div><div id="familyCards" class="family-cards"></div><div id="familyEmpty" class="empty hidden"><div class="empty-symbol">♡</div><h2>Make room for your favorite people.</h2><p>Add a person to begin their photo album.</p></div></section>
+      <section id="categoryPage" class="hidden"><div class="titlebar"><div><h1>Albums</h1><small>A familiar place for every collection.</small></div><div class="spacer"></div><label class="option"><input id="hideEmptyAlbums" type="checkbox" data-write> Hide empty</label><button id="newAlbum" data-write>＋ New album</button></div><div id="starterAlbums" class="panel section hidden"><h2>Choose your starting point</h2><p class="muted">Make your own albums as you go, or add familiar starter categories such as office scenes, cooking, and family meals.</p><div class="row"><button id="keepEmptyAlbums" data-write>Keep my own albums</button><button id="addStarterAlbums" data-write class="primary">Preview starter albums…</button></div></div><div id="categoryCards" class="album-grid section"></div></section>
+      <section id="familyPage" class="hidden"><div class="titlebar"><div><h1>People</h1><small>Familiar faces. Shared memories.</small></div><div class="spacer"></div><button id="exportPeople" data-write>Export albums…</button><button id="addFamily" data-write>＋ Add person</button></div><div class="panel section"><div class="row"><div style="flex:1"><b>Help SmartSort recognize someone</b><p class="muted" style="margin:7px 0 0">Start with 2 clear, different reference photos. Add varied angles and lighting later. Approve their face in each photo.</p></div><button id="familyRecheck" data-write>Update people albums</button></div></div><div id="familyCards" class="family-cards"></div><div id="familyEmpty" class="empty hidden"><div class="empty-symbol">♡</div><h2>Make room for your favorite people.</h2><p>Add a person to begin their photo album.</p></div></section>
       <section id="duplicatePage" class="hidden"><div class="titlebar"><div><h1>Review copies</h1><small>Keep the photos you want. Original source files stay untouched.</small></div><div class="spacer"></div><button id="findSimilar" data-write>Find similar copies</button></div><div class="review-tabs"><button data-review="all" class="active">All</button><button data-review="exact">Exact copies</button><button data-review="similar">Similar photos</button></div><small id="duplicateCount"></small><div id="duplicateCards"></div><div id="duplicateEmpty" class="empty hidden"><div class="empty-symbol">✓</div><h2>Nothing waiting for a decision.</h2><p>Exact copies are collected during organizing. Use Find similar copies to compare edited or resized photos already in your library.</p></div><div class="toolbar page-controls"><button id="duplicatePrev">‹ Previous</button><small id="duplicatePageLabel"></small><button id="duplicateNext">Next ›</button></div></section>
       <section id="settingsPage" class="hidden">
+        <div class="panel section"><h2>Your workspace</h2><p class="muted">Give your photographs more room. Ctrl+B shows or hides navigation; F11 toggles fullscreen.</p><div class="layout-options"><button data-sidebar-mode="expanded">Expanded sidebar</button><button data-sidebar-mode="compact">Icons only</button><button data-sidebar-mode="hidden">Hide sidebar</button></div><div class="row section"><button id="settingsFocus">Toggle focus mode</button><button id="fullscreenToggle">Fullscreen · F11</button><button id="resetLayout" class="quiet">Reset panel sizes</button></div></div>
         <h1>Settings</h1><small>Make SmartSort feel right for you.</small>
         <div class="panel section"><h2>Appearance</h2><div class="row"><label for="themeChoice">Theme</label><select id="themeChoice" data-write><option value="light">Light</option><option value="dark">Dark</option></select><div class="spacer"></div><button id="manageAlbums">Manage albums</button></div></div>
-        <div class="panel section"><h2>Your library</h2><p class="muted" id="savedOutput"></p><button id="settingsOutput" data-write>Change destination…</button><p><small>Photos are copied into the destination. Keep the application files in your existing project folder to retain saved people and previous decisions.</small></p></div>
-        <div class="panel section"><h2>Keep your library settings</h2><p class="muted">Back up saved people and their face references, albums, descriptions, favorites, and decisions. Photo files and downloaded models are kept separately.</p><div class="row"><button id="backupLibrary" data-write>Save metadata backup…</button><button id="restoreLibrary" data-write>Restore a backup…</button></div></div>
+        <div class="panel section"><h2>Your library</h2><p class="muted" id="savedOutput"></p><div class="row"><button id="settingsOutput" data-write>Change destination…</button><button id="relocateLibrary" data-write>Locate a moved library…</button></div><p><small>Photos are copied into the destination. Your saved people and settings live in the app data folder shown below. Moving the two Python files does not reset them.</small></p></div>
+        <div class="panel section"><h2>Keep your library settings</h2><p class="muted">Back up saved people and their face references, albums, descriptions, favorites, and decisions. Photo files and downloaded models are kept separately.</p><div class="row"><button id="backupLibrary" data-write>Save metadata backup…</button><button id="restoreLibrary" data-write>Restore a backup…</button><button id="importLegacy" data-write>Import earlier version…</button></div></div>
+        <div class="panel section"><h2>Offline readiness</h2><p class="muted">Prepare the models once, then keep all photo processing on this computer. Strict offline mode prevents model downloads.</p><div id="modelReadiness" class="model-readiness"></div><div class="row section"><button id="prepareModels" data-write>Prepare offline models</button><button id="verifyModels" data-write>Verify local files</button></div><label class="option"><input id="strictOffline" type="checkbox" data-write> Strict offline mode</label><p id="offlineSummary" class="muted"></p><details><summary>Storage and image support</summary><div id="storageDetails" class="storage-details"></div></details></div>
+        <div class="panel section"><h2>Suggested starter albums</h2><p class="muted">Start with your own albums, or add SmartSort’s suggested categories. Restoring the defaults only adds missing definitions; it preserves your existing collections.</p><button id="restoreDefaults" data-write>Add missing starter albums…</button></div>
         <details id="advancedSettings"><summary>Advanced</summary><div class="advanced-content">
           <p class="muted">The defaults are a good starting point. These settings control local processing and how photos are grouped.</p>
           <div class="panel"><h2>Image descriptions</h2><p id="captionStatus" class="muted">Checking local description model…</p><label class="option"><input id="captionEnabled" data-write type="checkbox" checked> Enable AI descriptions during organizing</label><label class="option"><input id="captionAutomatic" data-write type="checkbox" checked> Automatically examine a few new discoveries after each scan</label><small>First use downloads the description model once. After setup, descriptions run on this computer. You can also use Describe on selected photos, or Analyze discoveries.</small></div>
@@ -1563,9 +1826,9 @@ HTML = r'''<!doctype html>
       </section>
       <section id="activityPage" class="hidden"><div class="titlebar"><div><h1>Recent activity</h1><small>Your latest library changes, in one place.</small></div><div class="spacer"></div><button id="activityUndo" data-write>Undo last action</button></div><div id="activityList" class="section"></div><div id="activityEmpty" class="empty hidden"><div class="empty-symbol">◷</div><h2>Your library's story starts here.</h2><p>Renames, album changes, exports, and other saved actions will appear here.</p></div><p class="muted"><small>Showing up to 100 recent recorded actions. Undo is available for the most recent supported action.</small></p></section>
     </main>
-    <aside id="inspector" class="right hidden"><div class="row"><b style="font-size:12px">Photo details</b><div class="spacer"></div><button id="closeInspector" class="quiet">×</button></div><div id="details" class="details muted section">Select a photo to see its details.</div></aside>
+    <aside id="inspector" class="right hidden"><button id="inspectorResize" class="panel-resizer" role="separator" aria-label="Resize photo details" aria-orientation="vertical" tabindex="0"></button><div class="row"><b style="font-size:12px">Photo details</b><div class="spacer"></div><button id="closeInspector" class="quiet">×</button></div><div id="details" class="details muted section">Select a photo to see its details.</div></aside>
   </div>
-  <footer><span style="color:var(--good)">●</span><span id="status">Opening your library…</span><div class="spacer"></div><span>On this computer · SmartSort 1.5</span></footer>
+  <footer><span style="color:var(--good)">●</span><span id="status">Opening your library…</span><div class="spacer"></div><span>On this computer · SmartSort 1.5.1</span></footer>
 
   <dialog id="importDialog"><div class="row"><h2 style="font-size:23px;margin:0">Organize photos</h2><div class="spacer"></div><button id="importClose" class="quiet">×</button></div><p class="muted" style="margin-top:12px">Choose the photos you want to bring into your library.</p><div class="import-choice"><div class="row"><button id="source" data-write>Choose a folder</button><button id="files" data-write>Choose photos</button></div><span id="sourceLabel" class="muted">No photos selected yet</span></div><div class="field"><label for="output">Save organized photos to</label><div class="row"><input id="output" data-write style="flex:1"><button id="outputPick" data-write>Browse</button></div></div><div class="row"><label class="option muted"><input id="recursive" data-write type="checkbox" checked> Include subfolders</label><div class="spacer"></div><small>Up to <span id="inputLimit">5,000</span> photos at a time</small></div><div class="row" style="margin-top:26px"><button id="importAdvanced" class="quiet">Advanced settings</button><div class="spacer"></div><button id="organizeConfirm" data-write class="primary">Organize photos</button></div></dialog>
   <dialog id="reportDialog" class="dialogwide"><div class="row"><h2>Task details</h2><div class="spacer"></div><button id="reportClose" class="quiet">Close</button></div><p class="muted">The summary includes skipped files and anything that needs another try.</p><pre id="report">No task has run yet.</pre></dialog>
@@ -1575,8 +1838,8 @@ HTML = r'''<!doctype html>
   <dialog id="peopleEditor" class="dialogmedium"><h2>Who is in these photos?</h2><p id="peopleEditorNote" class="muted"></p><div id="peopleEditorList"></div><small>Leaving everyone unchecked marks these photos as having no enrolled people. Your choice overrides automatic tags.</small><div class="row" style="margin-top:22px"><button id="peopleEditorClose" class="quiet">Cancel</button><div class="spacer"></div><button id="savePeople" data-write class="primary">Save people</button></div></dialog>
   <dialog id="referenceMemberPicker" class="dialogmedium"><h2>Use photo as a reference</h2><p class="muted">Choose the person, then select their face. Nothing is added until you confirm.</p><div id="referenceMemberList"></div><button id="referenceMemberClose" class="quiet">Cancel</button></dialog>
   <dialog id="preview"><div class="viewer-toolbar"><button id="previewPrev" title="Previous photo">‹</button><button id="previewNext" title="Next photo">›</button><b id="previewName"></b><div class="spacer"></div><button id="previewFavorite" data-write title="Favorite">☆</button><button id="previewPeople" data-write>People</button><button id="previewReference" data-write>Use as reference</button><button id="previewClose" title="Close · Esc">×</button></div><div id="viewerStage"><img id="previewImage" alt="Photo preview" draggable="false"><p id="previewStatus"></p></div><div class="viewer-toolbar viewer-bottom"><button id="zoomOut">−</button><span id="zoomLabel">100%</span><button id="zoomIn">＋</button><button id="fitImage">Fit</button><span>Scroll to zoom · drag to pan · ← → to browse</span></div></dialog>
-  <dialog id="familyEnrollment" class="dialogwide"><div class="row"><h2 id="enrollmentTitle">Add a person</h2><div class="spacer"></div><button id="enrollmentClose" class="quiet">Close</button></div><div class="field"><label for="familyName">Person's name</label><input id="familyName" data-write maxlength="60" placeholder="e.g. Aai"></div><p class="muted">Start with 3 different photos; 7–9 varied references are recommended. You can save up to 24. In group photos, choose only this person's face.</p><div class="row"><button id="chooseReferences" data-write>Choose reference photos</button><button id="cancelReferences" class="quiet hidden">Stop preparing</button><small id="referenceSelection">No faces selected</small></div><div id="enrollmentStatus" class="notice hidden"></div><div id="referenceCandidates"></div><div class="row"><div class="spacer"></div><button id="saveFamily" data-write class="primary">Save person</button></div></dialog>
-  <dialog id="familyProfile" class="dialogwide"><div class="row"><h2 id="profileTitle">Person</h2><div class="spacer"></div><button id="profileClose" class="quiet">Close</button></div><div class="field"><label for="profileName">Name</label><div class="row"><input id="profileName" data-write maxlength="60" style="flex:1"><button id="renameFamily" data-write>Rename</button></div></div><div id="profileStatus" class="notice"></div><div class="row"><button id="profileAddReferences" data-write>Add reference photos</button><button id="profileAlbum">View photos</button><div class="spacer"></div><button id="deleteFamily" data-write class="danger">Remove person</button></div><div id="profileReferences" class="reference-list"></div><small>Fewer than 3 references pauses automatic recognition. Removing a person does not delete photographs.</small></dialog>
+  <dialog id="familyEnrollment" class="dialogwide"><div class="row"><h2 id="enrollmentTitle">Add a person</h2><div class="spacer"></div><button id="enrollmentClose" class="quiet">Close</button></div><div class="field"><label for="familyName">Person's name</label><input id="familyName" data-write maxlength="60" placeholder="e.g. Aai"></div><p class="muted">Start with 2 clear, different photos. Add more varied references when useful, up to 24. In group photos, choose only this person's face.</p><div class="row"><button id="chooseReferences" data-write>Choose reference photos</button><button id="cancelReferences" class="quiet hidden">Stop preparing</button><small id="referenceSelection">No faces selected</small></div><div id="enrollmentStatus" class="notice hidden"></div><div id="referenceCandidates"></div><div class="row"><div class="spacer"></div><button id="saveFamily" data-write class="primary">Save person</button></div></dialog>
+  <dialog id="familyProfile" class="dialogwide"><div class="row"><h2 id="profileTitle">Person</h2><div class="spacer"></div><button id="profileClose" class="quiet">Close</button></div><div class="field"><label for="profileName">Name</label><div class="row"><input id="profileName" data-write maxlength="60" style="flex:1"><button id="renameFamily" data-write>Rename</button></div></div><div id="profileStatus" class="notice"></div><div class="row"><button id="profileAddReferences" data-write>Add reference photos</button><button id="profileAlbum">View photos</button><div class="spacer"></div><button id="deleteFamily" data-write class="danger">Remove person</button></div><div id="profileReferences" class="reference-list"></div><small>Fewer than 2 references pauses automatic recognition. Removing a person does not delete photographs.</small></dialog>
   <dialog id="renameDialog" class="dialogwide">
     <div class="row"><h2 id="renameTitle">Rename photo</h2><div class="spacer"></div><button id="renameClose" class="quiet">Cancel</button></div>
     <p class="muted">Change the names of the copies in your library. Original source files keep their names, and each photo keeps its extension.</p>
@@ -1590,6 +1853,10 @@ HTML = r'''<!doctype html>
   <dialog id="coverDialog" class="dialogmedium"><h2>Use as album cover</h2><p class="muted">Choose an album that contains this photo.</p><div id="coverChoices"></div><button id="coverClose" class="quiet">Cancel</button></dialog>
   <dialog id="exportPeopleDialog" class="dialogmedium"><div class="row"><h2>Export people albums</h2><div class="spacer"></div><button id="exportPeopleClose" class="quiet">Cancel</button></div><p class="muted">Each selected person gets a folder of photo copies. If you kept two copies, both are exported. Group photos appear in each matching person's folder.</p><div id="exportPeopleChoices"></div><div class="row section"><div class="spacer"></div><button id="exportPeopleConfirm" data-write class="primary">Choose destination…</button></div></dialog>
   <dialog id="restoreDialog" class="dialogmedium"><h2>Restore this backup?</h2><p class="muted" id="restoreDate"></p><div id="restoreCounts" class="metadata-grid"></div><div class="notice">This replaces saved library metadata, including people, descriptions, favorites, albums, and previous decisions. Photo files stay in place. Previous file-operation Undo history is cleared. A safety copy of current metadata is saved first.</div><p><small>The backup contains face references and personal names. Keep it somewhere you trust. It contains no original photos or model weights.</small></p><div class="row"><button id="restoreClose" class="quiet">Cancel</button><div class="spacer"></div><button id="restoreConfirm" data-write class="primary">Restore metadata</button></div></dialog>
+  <dialog id="categoryDialog" class="dialogmedium"><h2 id="categoryDialogTitle">Manage album</h2><p id="categoryDialogInfo" class="muted"></p><div id="categoryNewNameField" class="field"><label for="categoryNewName">New album name</label><input id="categoryNewName" data-write maxlength="100"></div><div id="categoryDispositionField" class="field"><label for="categoryDisposition">What should happen to its photos?</label><select id="categoryDisposition" data-write><option value="others">Return to Discoveries / Others</option><option value="category">Move to another album</option><option value="auto">Automatically organize into remaining albums</option></select></div><div id="categoryTargetField" class="field"><label for="categoryTarget">Destination album</label><select id="categoryTarget" data-write></select></div><p class="muted"><small>A preview appears before anything changes. Only organized output copies are affected.</small></p><div class="row"><button id="categoryCancel" class="quiet">Cancel</button><div class="spacer"></div><button id="categoryPreview" data-write class="primary">Preview change</button></div></dialog>
+  <dialog id="operationDialog" class="dialogwide"><h2 id="operationTitle">Review change</h2><div id="operationSummary"></div><div id="operationWarnings" class="notice hidden"></div><div id="operationItems" class="rename-list"></div><p id="operationStale" class="warning hidden">The library changed. Close this preview and prepare it again.</p><div class="row"><button id="operationClose" class="quiet">Cancel</button><div class="spacer"></div><button id="operationApply" data-write class="primary">Apply change</button></div></dialog>
+  <dialog id="discoveryPeopleDialog" class="dialogwide"><div class="row"><h2>People in this discovery</h2><div class="spacer"></div><button id="discoveryPeopleClose" class="quiet">Cancel</button></div><p class="muted">Similar photos can show different people. Select only the photos you want to review for one person.</p><div class="formgrid"><div class="field"><label for="discoveryPeopleMode">What would you like to do?</label><select id="discoveryPeopleMode" data-write><option value="new">Create a new person</option><option value="tag">Add photos to an existing person</option><option value="references">Add approved reference faces to a person</option></select></div><div id="discoveryPersonField" class="field"><label for="discoveryPerson">Person</label><select id="discoveryPerson" data-write></select></div></div><p id="discoveryPeopleNote" class="muted"></p><div class="row"><button id="discoverySelectPage" data-write>Select this page</button><button id="discoveryClear" data-write class="quiet">Clear selection</button><div class="spacer"></div><small id="discoverySelectionCount"></small></div><div id="discoveryPhotoChoices" class="review-photo-grid section"></div><div class="row section"><button id="discoveryPhotosPrev">‹ Previous</button><small id="discoveryPhotosPage"></small><button id="discoveryPhotosNext">Next ›</button></div><label id="discoveryConfirmField" class="option"><input id="discoveryConfirmPerson" data-write type="checkbox"> I checked that the selected photos show this person.</label><div class="row section"><div class="spacer"></div><button id="discoveryPeopleContinue" data-write class="primary">Review faces</button></div></dialog>
+  <div id="albumMenu" class="popup-menu hidden" role="menu" aria-label="Album options"></div>
   <div id="contextMenu" class="hidden"><button id="contextOpen">Open photo</button><button id="contextSimilar" data-write>Find similar photos</button><button id="contextFavorite" data-write>Favorite</button><div class="context-divider"></div><button id="contextRename" data-write>Rename… <small style="float:right">F2</small></button><button id="contextMove" data-write>Move to album…</button><button id="contextCover" data-write>Use as album cover…</button><button id="contextDescribe" data-write>Describe selected photos</button><button id="contextExport" data-write>Export selected photos…</button><div class="context-divider"></div><button id="contextPeople" data-write>Edit people…</button><button id="contextReference" data-write>Use as reference…</button></div>
   <div id="toast" class="hidden" role="status"></div>
   <script>
@@ -1606,6 +1873,7 @@ let selected = new Set(), filterPeople = new Set(), rangeAnchor = -1, activeItem
 let commandBusy = false, polling = false, preferencesLoaded = false, outputDirty = false;
 let galleryToken = 0, inspectToken = 0, previewToken = 0, discoveryToken = 0;
 let duplicateToken = 0, duplicatePage = 1, duplicateResult = null, reviewKind = 'all';
+let editOriginal='', editRevision=-1;
 let editMode = 'category', editGroup = '', selectionContext = null, peopleContext = null, referenceContext = null;
 let previewContext = '', previewIndex = -1, previewItem = null, previewRevision = -1;
 let viewerZoom = 1, panX = 0, panY = 0, pointerStart = null;
@@ -1616,6 +1884,51 @@ let albumToken = 0, activityToken = 0, renameContext = null, renamePlan = null;
 let descriptionContext = null, restorePlan = null, peopleExportContext = null;
 let discoveryPageIndex = 1;
 const DISCOVERY_PAGE_SIZE = 24;
+let categoryContext=null, operationPlan=null, shownOperationToken='', discoveryPeopleContext=null, discoveryPhotoResult=null, discoveryPhotoToken=0;
+let discoveryPeopleSelection=new Set();
+let sidebarMode = 'expanded', lastSidebarMode = 'expanded', focusMode = false;
+let collapsedSections = {}, sidebarWidth = 228, inspectorWidth = 280;
+
+function applyLayout(save = false) {
+  document.body.classList.toggle('sidebar-compact', sidebarMode === 'compact');
+  document.body.classList.toggle('sidebar-hidden', sidebarMode === 'hidden');
+  document.body.classList.toggle('focus-mode', focusMode);
+  document.documentElement.style.setProperty('--sidebar-width', sidebarWidth+'px');
+  document.documentElement.style.setProperty('--inspector-width', inspectorWidth+'px');
+  $('sidebarToggle').title = (focusMode || sidebarMode === 'hidden' ? 'Show sidebar' : 'Hide sidebar') + ' · Ctrl+B';
+  $('sidebarToggle').setAttribute('aria-expanded',String(!focusMode && sidebarMode !== 'hidden'));
+  $('focusToggle').setAttribute('aria-pressed',String(focusMode));
+  for(const [id,value,min,max] of [['sidebarResize',sidebarWidth,170,360],['inspectorResize',inspectorWidth,220,440]]){const el=$(id);el.setAttribute('aria-valuenow',String(value));el.setAttribute('aria-valuemin',String(min));el.setAttribute('aria-valuemax',String(max));}
+  $('focusToggle').classList.toggle('active',focusMode);
+  document.querySelectorAll('[data-sidebar-mode]').forEach(button => button.classList.toggle('active',button.dataset.sidebarMode===sidebarMode));
+  const ids = {people:'peopleSection',albums:'albumsSection',discoveries:'discoverySection'};
+  document.querySelectorAll('[data-section]').forEach(button => {
+    const key=button.dataset.section, collapsed=!!collapsedSections[key];
+    button.setAttribute('aria-expanded',String(!collapsed));
+    $(ids[key]).classList.toggle('hidden',collapsed && sidebarMode !== 'compact');
+  });
+  if (save) savePreference({sidebar_mode:sidebarMode,sidebar_width:sidebarWidth,inspector_width:inspectorWidth,collapsed_sections:collapsedSections,focus_mode:focusMode});
+}
+function toggleSidebar() {
+  if (focusMode) { focusMode=false; sidebarMode=lastSidebarMode; }
+  else if(sidebarMode==='hidden') sidebarMode=lastSidebarMode;
+  else { lastSidebarMode=sidebarMode; sidebarMode='hidden'; }
+  applyLayout(true);
+}
+function toggleFocus() { focusMode=!focusMode; applyLayout(true); }
+function setupResize(id,panel) {
+  const handle=$(id);let drag=null;
+  const update=x=>{
+    if(panel==='sidebar') sidebarWidth=Math.round(Math.max(170,Math.min(360,window.innerWidth*.34,x)));
+    else inspectorWidth=Math.round(Math.max(220,Math.min(440,window.innerWidth*.38,window.innerWidth-x)));
+    applyLayout();
+  };
+  handle.addEventListener('pointerdown',event=>{drag=event.pointerId;handle.setPointerCapture(drag);document.body.classList.add('panel-dragging');event.preventDefault();});
+  handle.addEventListener('pointermove',event=>{if(drag===event.pointerId)update(event.clientX);});
+  ['pointerup','pointercancel','lostpointercapture'].forEach(name=>handle.addEventListener(name,()=>{if(drag===null)return;drag=null;document.body.classList.remove('panel-dragging');applyLayout(true);}));
+  handle.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight'].includes(event.key))return;event.preventDefault();const delta=event.key==='ArrowRight'?10:-10;if(panel==='sidebar')sidebarWidth=Math.max(170,Math.min(360,sidebarWidth+delta));else inspectorWidth=Math.max(220,Math.min(440,inspectorWidth-delta));applyLayout(true);});
+}
+
 
 async function api(name, ...args) {
   if (!window.pywebview?.api?.[name]) throw new Error('The desktop connection is not ready.');
@@ -1662,7 +1975,7 @@ function controls() {
   $('cancelReferences').classList.toggle('hidden', !(state?.busy && state.job === 'family-references'));
   $('enrollmentClose').disabled = !!state?.busy && state.job === 'family-references';
   $('chooseReferences').disabled = busy;
-  $('saveFamily').disabled = busy || !enrollmentData?.ready || !referenceChoices.size || !$('familyName').value.trim() || (enrollmentTarget === null && referenceChoices.size < 3);
+  $('saveFamily').disabled = busy || !enrollmentData?.ready || !referenceChoices.size || !$('familyName').value.trim() || (enrollmentTarget === null && referenceChoices.size < (state?.reference_minimum || 2));
   $('familyRecheck').disabled = busy || !state?.family_members.some(member => member.active);
   $('exportPeople').disabled = busy || !state?.family_members.length;
   $('findSimilar').disabled = busy || !state?.total;
@@ -1680,11 +1993,21 @@ function controls() {
   $('resetDescription').disabled = busy || !descriptionContext || descriptionContext.revision !== state?.revision;
   $('restoreConfirm').disabled = busy || !restorePlan || restorePlan.revision !== state?.revision;
   $('activityUndo').disabled = busy || !state?.undo?.available;
+  $('strictOffline').disabled=busy || !!state?.runtime?.packaged;
+  $('operationApply').disabled=busy || !operationPlan || operationPlan.revision!==state?.revision || (operationPlan.kind==='category' && operationPlan.report?.changed===false);
+  $('operationStale').classList.toggle('hidden',!operationPlan || operationPlan.revision===state?.revision);
+  updateDiscoveryControls(busy);
   $('exportPeopleConfirm').disabled = busy || !peopleExportContext || peopleExportContext.revision !== state?.revision || !$('exportPeopleChoices').querySelector('input:checked');
 }
 
 function applyPreferences(preferences) {
   preferencesLoaded = true;
+  sidebarMode=['expanded','compact','hidden'].includes(preferences.sidebar_mode)?preferences.sidebar_mode:'expanded';
+  if(sidebarMode!=='hidden')lastSidebarMode=sidebarMode;
+  sidebarWidth=Math.max(170,Math.min(360,Number(preferences.sidebar_width)||228));
+  inspectorWidth=Math.max(220,Math.min(440,Number(preferences.inspector_width)||280));
+  collapsedSections=preferences.collapsed_sections&&typeof preferences.collapsed_sections==='object'?preferences.collapsed_sections:{};
+  focusMode=!!preferences.focus_mode;applyLayout();
   const theme = preferences.theme === 'dark' ? 'dark' : 'light';
   document.body.classList.toggle('dark', theme === 'dark');
   $('themeChoice').value = theme;
@@ -1741,7 +2064,7 @@ async function poll() {
   try {
     const next = await api('state');
     const changed = !state || state.revision !== next.revision;
-    if (changed && state?.job === 'restore' && !next.busy) preferencesLoaded = false;
+    if (changed && ['restore','legacy-apply'].includes(state?.job) && !next.busy) preferencesLoaded = false;
     state = next;
     if (!preferencesLoaded) applyPreferences(state.preferences || {});
     if (!outputDirty && document.activeElement !== $('output')) $('output').value = state.output;
@@ -1754,12 +2077,15 @@ async function poll() {
       : caption.loaded ? 'Description model ready · ' + (caption.device || 'local processing')
       : caption.downloaded ? 'Description model downloaded. It loads when needed.'
       : caption.available === false ? 'Description support is not installed. Follow the additional installation step in the guide.'
-      : 'Ready for first-use setup. The description model will download when you first describe photos.';
+      : state.runtime?.strict_offline ? (state.runtime?.packaged ? 'Local description resources need repair. Reinstall or repair the packaged model files.' : 'Description files are not ready locally. Prepare offline models in Settings, allowing downloads if needed.')
+      : 'Ready for setup. Use Prepare offline models to download and verify the description resources.';
     $('discoveryAnalysisNote').textContent = state.stats?.caption_remaining > 0
       ? `More discoveries can be analyzed. Run Analyze discoveries to continue from the saved progress.`
       : 'Analyze photos to find fresh descriptions, names, and connections. Suggestions are ideas you can review.';
     $('status').textContent = state.busy ? 'Working locally · ' + state.message : (state.error ? 'Some items need attention · open Details' : state.message || 'Ready');
     updateTaskBanner();
+    renderRuntime();
+    if(!state.busy && state.operation_preview?.revision===state.revision && shownOperationToken!==state.operation_preview.token)showOperationPreview(state.operation_preview);
     if (changed) {
       selected.clear(); activeItem = null; rangeAnchor = -1;
       inspectToken++; previewToken++; discoveryToken++;
@@ -1788,7 +2114,7 @@ async function poll() {
 
 function updateTaskBanner() {
   const stats = state.stats || {};
-  const issues = (stats.errors?.length || 0) + (stats.naming_errors?.length || 0) + (stats.caption_errors?.length || 0) + (stats.cluster_errors?.length || 0);
+  const issues = (stats.errors?.length || 0) + (stats.naming_errors?.length || 0) + (stats.caption_errors?.length || 0) + (stats.cluster_errors?.length || 0) + (stats.face_discovery_errors?.length || 0);
   const notices = (stats.warnings?.length || 0) + (state.notices?.length || 0);
   const visible = state.busy || !!state.error || Object.keys(stats).length > 0 || notices > 0;
   $('taskBanner').classList.toggle('hidden', !visible);
@@ -1798,6 +2124,8 @@ function updateTaskBanner() {
     duplicate:'Saving your choice',undo:'Undoing the last action',suggestions:'Refreshing discovery names',recluster:'Regrouping discoveries',
     descriptions:'Describing your photos','description-edit':'Saving your description','discovery-analysis':'Examining discoveries',
     'image-search':'Finding similar content',rename:'Renaming output copies','album-cover':'Updating the album cover',
+    'category-preview':'Preparing album change','category-apply':'Updating your album','people-analysis':'Checking faces',
+    'models-prepare':'Preparing offline models','models-verify':'Verifying model files','legacy-preview':'Inspecting earlier data','legacy-apply':'Importing earlier data','relocate-preview':'Checking the new location','relocate-apply':'Updating library paths',
     export:'Exporting photo copies',backup:'Saving library metadata',restore:'Restoring library metadata'};
   let title = state.busy ? (jobNames[state.job] || 'Updating your library') : state.message;
   if (!state.busy && (state.error || issues)) title = 'Some photos need attention';
@@ -1826,13 +2154,23 @@ function navButton(label, count, active, callback, icon = '▧') {
   button.className = 'nav' + (active ? ' active' : '');
   button.innerHTML = `<span class="nav-icon">${esc(icon)}</span><span class="label">${esc(label)}</span>${count != null ? `<span class="count">${Number(count).toLocaleString()}</span>` : ''}`;
   button.onclick = callback;
+  button.title = label + (count != null ? ' · ' + Number(count).toLocaleString() + ' photos' : '');
+  button.setAttribute('aria-label',button.title);
   return button;
 }
 
+function usefulSuggestions(id) {
+  return (state?.suggestions?.[id] || []).filter(hint => ['strong','possible'].includes(hint.level) && hint.name && !/^(image|photo|picture|unknown|object|others?|uncategorized|a person|person|people|man|woman|a man|a woman)$/i.test(String(hint.name).trim()));
+}
 function groupTitle(id) {
-  const hint = state?.suggestions?.[id]?.[0];
-  if (hint && ['strong','possible'].includes(hint.level)) return pretty(hint.name);
+  const hint=usefulSuggestions(id)[0];
+  if(hint) return pretty(hint.name);
+  if(state?.people_hints?.[id]?.kind==='people')return 'People to review';
   return id === 'Unclustered' || id === 'unclustered' ? 'Photos to explore' : 'Unsorted group';
+}
+function categoryRows(includeHidden=false) {
+  return [...(state?.category_state?.categories || [])].filter(row => includeHidden || !state.category_state.hide_empty || row.count || row.pinned)
+    .sort((a,b)=>Number(b.pinned)-Number(a.pinned) || a.name.localeCompare(b.name));
 }
 
 function renderSidebar() {
@@ -1846,9 +2184,12 @@ function renderSidebar() {
   );
   $('familyNav').replaceChildren(...state.family_members.map(member => navButton(
     member.name,state.family_counts[member.id] || 0,isGallery('family:'+member.id),() => go('gallery','family:'+member.id),'◉')));
-  const names = [...new Set([...Object.keys(state.categories),...Object.keys(state.counts)])].filter(name => name !== 'Others');
-  $('cats').replaceChildren(...names.map(name => {
-    const button = navButton(pretty(name),state.counts[name] || 0,isGallery(name),() => go('gallery',name),'▰');
+  const rows=categoryRows();
+  if(state.counts.Family) rows.push({name:'Family',count:state.counts.Family});
+  $('cats').replaceChildren(...rows.map(row => {
+    const name=row.name;
+    const button = navButton(pretty(name),row.count || 0,isGallery(name),() => go('gallery',name),row.pinned?'★':'▰');
+    if(name!=='Family') attachAlbumMenu(button,name);
     button.dataset.album = name;
     button.addEventListener('dragover', event => {
       if (!state.busy && Object.hasOwn(state.categories,name) && event.dataTransfer.types.includes('application/x-smartsort-selection')) {
@@ -1878,6 +2219,7 @@ function renderSidebar() {
 
 function go(nextView, nextCategory = '', nextGroup = '') {
   view = nextView; category = nextCategory; group = nextGroup; page = 1;
+  $('mainContent').scrollTop=0;
   if (nextCategory === 'library:recent') {
     $('sort').value = 'added_desc';
     $('timelineToggle').setAttribute('aria-pressed','false');
@@ -1952,7 +2294,7 @@ async function loadGallery() {
           : `Ranked ${response.total.toLocaleString()} photos for “${state.search.query}” · closest first with Relevance sort`)
       : state.busy ? 'Searching your photos…' : 'Search stopped. Search again to finish.') : '';
     $('clearSearch').classList.toggle('hidden',!state.search && !$('search').value);
-    const suggestions = group ? state.suggestions[group] || [] : [];
+    const suggestions = group ? usefulSuggestions(group) : [];
     $('clusterSummary').classList.toggle('hidden',!suggestions.length);
     $('clusterSummary').innerHTML = suggestions.length ? '<b>' + (suggestions[0].level === 'low' ? 'Possible topics: ' : 'Suggested topics: ') + '</b>' + suggestions.slice(0,3).map(hint => `${esc(pretty(hint.name))} <span class="evidence ${esc(hint.level)}">${esc(hint.level)}</span>`).join(' · ') : '';
     const grid = $('gallery'); grid.replaceChildren();
@@ -2117,7 +2459,7 @@ function showContext(x,y,item) {
   $('contextFavorite').textContent = item.favorite ? 'Remove favorite' : 'Favorite';
   $('contextReference').disabled = commandBusy || state.busy || !state.family_members.length;
 }
-function hideContext() { $('contextMenu').classList.add('hidden'); }
+function hideContext() { $('contextMenu').classList.add('hidden'); $('albumMenu').classList.add('hidden'); }
 
 function favoriteSelection() {
   if (!result || !selected.size) return;
@@ -2180,6 +2522,7 @@ function pickerList() {
 
 function edit(mode,name = '',description = '',targetGroup = group) {
   if (state?.busy) return;
+  editOriginal=name;editRevision=state.revision;
   editMode = mode; editGroup = targetGroup;
   $('editTitle').textContent = mode === 'promote' ? 'Make this group an album' : name ? 'Edit album' : 'New album';
   $('editName').value = name; $('editName').readOnly = mode === 'category' && !!name;
@@ -2187,45 +2530,166 @@ function edit(mode,name = '',description = '',targetGroup = group) {
   $('edit').showModal(); controls();
 }
 
+function attachAlbumMenu(element,name) {
+  element.addEventListener('contextmenu',event=>{event.preventDefault();openAlbumMenu(event,name);});
+  element.addEventListener('keydown',event=>{if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();openAlbumMenu(event,name);}});
+}
+function openAlbumMenu(event,name) {
+  if(!state||state.busy)return;
+  event?.preventDefault();event?.stopPropagation();hideContext();
+  const row=categoryRows(true).find(item=>item.name===name);if(!row)return;
+  const revision=state.revision;
+  const commands=[
+    ['Open album',()=>go('gallery',name)],
+    [row.pinned?'Unpin album':'Pin to top',()=>action(()=>api('category_preferences',revision,name,!row.pinned,null))],
+    ['Edit description…',()=>edit('category',name,row.description||'')],
+    ['Rename album…',()=>openCategoryOperation('rename',name)],
+    ['Merge into another album…',()=>openCategoryOperation('merge',name)],
+    ['Export photo copies…',()=>action(()=>api('export','category',[name],revision))],
+    ['Delete album…',()=>openCategoryOperation('delete',name)]
+  ];
+  $('albumMenu').replaceChildren(...commands.map(([label,callback])=>{const button=document.createElement('button');button.type='button';button.role='menuitem';button.textContent=label;button.onclick=()=>{hideContext();if(state.revision!==revision)return toast('The library changed. Open album options again.');callback();};return button;}));
+  $('albumMenu').classList.remove('hidden');
+  const rect=event?.currentTarget?.getBoundingClientRect();
+  const x=event?.clientX || rect?.left || 20,y=event?.clientY || rect?.bottom || 80;
+  $('albumMenu').style.left=Math.max(8,Math.min(x,innerWidth-$('albumMenu').offsetWidth-8))+'px';
+  $('albumMenu').style.top=Math.max(8,Math.min(y,innerHeight-$('albumMenu').offsetHeight-8))+'px';
+  $('albumMenu').querySelector('button')?.focus();
+}
+function openCategoryOperation(operation,name) {
+  if(state.busy)return;
+  const row=categoryRows(true).find(item=>item.name===name);if(!row)return;
+  categoryContext={operation,name,revision:state.revision};
+  $('categoryDialogTitle').textContent={rename:'Rename album',merge:'Merge album',delete:'Delete album'}[operation];
+  $('categoryDialogInfo').textContent=`${pretty(name)} · ${Number(row.count||0).toLocaleString()} photos`;
+  $('categoryNewName').value=name;$('categoryDisposition').value='others';
+  $('categoryNewNameField').classList.toggle('hidden',operation!=='rename');
+  $('categoryDispositionField').classList.toggle('hidden',operation!=='delete'||!row.count);
+  $('categoryTargetField').classList.toggle('hidden',operation!=='merge');
+  const targets=categoryRows(true).filter(item=>item.name!==name&&item.is_registered!==false);
+  $('categoryTarget').replaceChildren(...targets.map(item=>new Option(pretty(item.name),item.name)));
+  $('categoryTarget').disabled=!targets.length;
+  $('categoryDisposition').querySelector('[value="category"]').disabled=!targets.length;
+  if(operation==='merge'&&!targets.length)return toast('Create a destination album first.');
+  $('categoryDialog').showModal();controls();
+}
+function showOperationPreview(plan) {
+  shownOperationToken=plan.token;operationPlan=plan;
+  const report=plan.report||{},warnings=Array.isArray(report.warnings)?report.warnings:[];
+  let title='Review change',summary='',items='';
+  if(plan.kind==='category'){
+    const labels={create:'Create album',edit:'Update album description',rename:'Rename album',merge:'Merge albums',delete:'Delete album',reset_defaults:'Add missing starter albums'};
+    title=labels[report.operation]||title;
+    summary=`<p><b>${esc(pretty(report.name||'Starter albums'))}</b>${report.target?' → <b>'+esc(pretty(report.target))+'</b>':''}</p><p>${Number(report.count||0).toLocaleString()} organized photos are included in this preview.</p>`;
+    if(report.operation==='delete')summary+='<p>The album definition will be removed. Photos will be placed in the destination shown by this preview. Original source files remain unchanged.</p>';
+    if(report.destinations&&Object.keys(report.destinations).length)summary+='<div class="metadata-grid">'+Object.entries(report.destinations).map(([name,count])=>`<span>Move to ${esc(pretty(name))}</span><b>${Number(count).toLocaleString()} photos</b>`).join('')+'</div>';
+    if(report.added_defaults?.length)summary+='<p><b>Albums to add:</b> '+report.added_defaults.map(name=>esc(pretty(name))).join(', ')+'</p>';
+    if(report.changed===false)summary+='<p class="muted">Everything in this preview is already up to date.</p>';
+    if(report.description)summary+=`<p class="muted">${esc(report.description)}</p>`;
+    if(report.items?.length)items='<table class="rename-table"><thead><tr><th>Photos included'+(report.count>100?' · first 100 shown':'')+'</th></tr></thead><tbody>'+report.items.map(item=>`<tr><td>${esc(item.name)}</td></tr>`).join('')+'</tbody></table>';
+  }else if(plan.kind==='legacy'){
+    title='Import earlier SmartSort data';
+    summary=`<p><b>From:</b> ${esc(report.source||report.name)}</p><p>This imports saved people, categories, and the photo index. It replaces current metadata after saving a backup. The photo files are kept in place.</p><div class="metadata-grid">`+Object.entries(report.counts||{}).map(([key,value])=>`<span>${esc(pretty(key))}</span><b>${esc(value)}</b>`).join('')+'</div>';
+    if(report.replaces_existing)summary+='<p class="warning">This installation already has saved data. Review the source carefully before replacing it.</p>';
+  }else if(plan.kind==='relocate'){
+    title='Use this library location';
+    summary=`<p><b>Previous:</b> ${esc(report.old_root)}</p><p><b>New:</b> ${esc(report.new_root)}</p><p>${Number(report.photos_verified||0).toLocaleString()} managed photos verified. SmartSort will update saved paths to this location. It does not move or delete the folders.</p>`;
+  }
+  $('operationTitle').textContent=title;$('operationSummary').innerHTML=summary;$('operationItems').innerHTML=items;
+  $('operationWarnings').textContent=warnings.map(item=>typeof item==='string'?item:JSON.stringify(item)).join('\n');
+  $('operationWarnings').classList.toggle('hidden',!warnings.length);
+  $('operationApply').textContent=plan.kind==='legacy'?'Import this data':plan.kind==='relocate'?'Update library location':'Apply change';
+  if(!$('operationDialog').open)$('operationDialog').showModal();controls();
+}
+function renderRuntime() {
+  const runtime=state?.runtime||{},models=runtime.models||[];
+  const signature=JSON.stringify(runtime)+JSON.stringify(state?.formats)+state.output;
+  $('strictOffline').checked=!!runtime.strict_offline;
+  if($('modelReadiness').dataset.signature===signature)return;
+  $('modelReadiness').dataset.signature=signature;
+  $('modelReadiness').replaceChildren(...models.map(model=>{
+    const row=document.createElement('div');row.className='model-row';
+    const status=model.ready?'Verified':model.state==='present'?'Present · verify files':pretty(model.state||'Missing');
+    row.innerHTML=`<b>${esc(model.name||model.key)}</b><span class="${model.ready?'ready':'muted'}">${esc(status)}</span>${model.error?'<small class="warning">'+esc(model.error)+'</small>':''}`;return row;
+  }));
+  $('strictOffline').checked=!!runtime.strict_offline;
+  $('offlineSummary').textContent=runtime.offline_models_ready?'All model bundles are verified for local use.':runtime.strict_offline?'Downloads are disabled. Prepare missing models from local caches, or temporarily allow downloads.':'Prepare offline models may download missing weights. After verification, enable strict offline mode.';
+  const fields=[['Your library',state.output],['Saved people and settings',runtime.data_dir],['Model weights',runtime.models_dir],['Application resources',runtime.resource_dir]];
+  const formats=state.formats||{};
+  $('storageDetails').innerHTML=fields.map(([label,path])=>`<b>${esc(label)}</b>${esc(path||'Not available')}`).join('')+`<b>Image support</b>AVIF: ${formats.avif?'available':'Pillow support is needed'} · HEIC / HEIF: ${formats.heif?'available':'pillow-heif support is needed'}<br>${esc((formats.extensions||[]).join(', '))}`;
+}
+function openDiscoveryPeople(id) {
+  if(state.busy||!state.groups[id])return;
+  discoveryPeopleContext={group:id,revision:state.revision,page:1};discoveryPhotoResult=null;discoveryPeopleSelection.clear();
+  $('discoveryPeopleMode').value='new';$('discoveryConfirmPerson').checked=false;
+  $('discoveryPerson').replaceChildren(...state.family_members.map(member=>new Option(member.name,member.id)));
+  for(const option of $('discoveryPeopleMode').options)if(option.value!=='new')option.disabled=!state.family_members.length;
+  $('discoveryPeopleDialog').showModal();updateDiscoveryControls();loadDiscoveryPhotos();
+}
+function updateDiscoveryControls(busy=commandBusy||!!state?.busy) {
+  if(!discoveryPeopleContext)return;
+  const mode=$('discoveryPeopleMode').value,newPerson=mode==='new',tag=mode==='tag';
+  const stale=discoveryPeopleContext.revision!==state?.revision,count=discoveryPeopleSelection.size;
+  $('discoveryPersonField').classList.toggle('hidden',newPerson);
+  $('discoveryConfirmField').classList.toggle('hidden',!tag);
+  $('discoverySelectionCount').textContent=`${count} selected${tag?'':' · up to 24 references'}`;
+  $('discoveryPeopleNote').textContent=stale?'This discovery changed. Close this dialog and open it again.':tag?'Choose photos that show the selected person. Existing people tags are preserved. These photos will not train recognition.':'Next, approve the correct face in each selected photo. Only approved reference photos will receive this person’s tag. Other photos can be checked later with Update people albums.';
+  $('discoveryPeopleContinue').textContent=tag?'Add reviewed photos':'Review faces';
+  $('discoveryPeopleContinue').disabled=busy||stale||!count||(!tag&&count>24)||(newPerson&&count<(state?.reference_minimum||2))||(!newPerson&&!$('discoveryPerson').value)||(tag&&!$('discoveryConfirmPerson').checked);
+  $('discoverySelectPage').disabled=busy||stale||!discoveryPhotoResult?.items?.length;
+  $('discoveryClear').disabled=busy||stale||!count;
+  $('discoveryPhotosPrev').disabled=busy||stale||!discoveryPhotoResult||discoveryPhotoResult.page<=1;
+  $('discoveryPhotosNext').disabled=busy||stale||!discoveryPhotoResult||discoveryPhotoResult.page>=discoveryPhotoResult.pages;
+}
+function renderDiscoveryPhotoChecks() {
+  $('discoveryPhotoChoices').querySelectorAll('input[data-photo]').forEach(input=>input.checked=discoveryPeopleSelection.has(input.dataset.photo));
+  $('discoveryConfirmPerson').checked=false;updateDiscoveryControls();
+}
+async function loadDiscoveryPhotos() {
+  const context=discoveryPeopleContext,token=++discoveryPhotoToken;if(!context)return;
+  try{
+    const response=await api('discovery_photos',context.group,context.revision,context.page);
+    if(token!==discoveryPhotoToken||!$('discoveryPeopleDialog').open||context!==discoveryPeopleContext)return;
+    discoveryPhotoResult=response;context.page=response.page;
+    $('discoveryPhotosPage').textContent=`${response.page} / ${response.pages} · ${response.total} photos`;
+    const previews=[];
+    $('discoveryPhotoChoices').replaceChildren(...response.items.map(item=>{
+      const label=document.createElement('label');label.className='review-photo';label.title=item.name;
+      label.innerHTML=`<div class="photo-placeholder">Loading…</div><input data-photo="${esc(item.id)}" type="checkbox" aria-label="Select ${esc(item.name)}" ${discoveryPeopleSelection.has(item.id)?'checked':''}><span>${esc(item.name)}</span>`;
+      label.querySelector('input').onchange=event=>{const limit=$('discoveryPeopleMode').value==='tag'?5000:24;if(event.target.checked){if(discoveryPeopleSelection.size>=limit){event.target.checked=false;return toast('Select up to '+limit+' photos for this step.');}discoveryPeopleSelection.add(item.id);}else discoveryPeopleSelection.delete(item.id);$('discoveryConfirmPerson').checked=false;updateDiscoveryControls();};
+      previews.push({holder:label.querySelector('.photo-placeholder'),key:item.id});return label;
+    }));updateDiscoveryControls();let cursor=0;
+    await Promise.all(Array.from({length:Math.min(4,previews.length)},async()=>{while(cursor<previews.length&&token===discoveryPhotoToken){const {holder,key}=previews[cursor++];let image=null;try{image=await api('image',key,context.revision,false);}catch(_){}if(token!==discoveryPhotoToken||!holder.isConnected)return;if(image){const img=document.createElement('img');img.src=image.src;img.alt='Photo to review';holder.replaceWith(img);}else holder.textContent='Preview unavailable';}}));
+  }catch(error){if(token===discoveryPhotoToken)toast(error.message||String(error));}
+}
+
 async function renderCategories() {
   const token = ++albumToken, revision = state.revision, previews = [];
-  const names = [...new Set([...Object.keys(state.categories),...Object.keys(state.counts)])].filter(name => name !== 'Others');
+  $('hideEmptyAlbums').checked=!!state.category_state?.hide_empty;
+  $('starterAlbums').classList.toggle('hidden',!!state.preferences?.categories_onboarded || categoryRows(true).length>0);
   const albums = [
-    ...state.family_members.map(member => ({name:member.name, key:'person:'+member.id,
-      category:'family:'+member.id, description:'Photos with ' + member.name, person:member.id})),
-    ...names.map(name => ({name:pretty(name), key:'category:'+name, category:name,
-      description:state.categories[name] || '', definition:Object.hasOwn(state.categories,name)}))
+    ...state.family_members.map(member=>({name:member.name,key:'person:'+member.id,category:'family:'+member.id,description:'Photos with '+member.name,person:member.id})),
+    ...categoryRows().map(row=>({name:pretty(row.name),key:'category:'+row.name,category:row.name,description:row.description,pinned:row.pinned,count:row.count,managed:true}))
   ];
-  $('categoryCards').replaceChildren(...albums.map(album => {
-    const cover = state.album_covers?.[album.key] || {};
-    const count = cover.count ?? (album.person ? state.family_counts[album.person] : state.counts[album.category]) ?? 0;
-    const card = document.createElement('article'); card.className = 'panel album-card';
-    card.innerHTML = `<button class="album-cover" title="Open ${esc(album.name)}"><span>${count ? 'Loading cover…' : 'No photos yet'}</span></button><div class="album-body"><div class="row"><h2>${esc(album.name)}</h2><div class="spacer"></div><small>${Number(count).toLocaleString()}</small></div><p class="muted">${esc(album.description || 'Your photo collection.')}</p><div class="row"><button class="open-album">Open album</button>${album.definition ? '<button class="edit-album" data-write>Edit</button>' : ''}${album.person ? '<button class="export-album" data-write>Export…</button>' : ''}${cover.manual ? '<button class="reset-cover quiet" data-write>Auto cover</button>' : ''}${album.definition ? '<button class="remove-album quiet" data-write>Remove</button>' : ''}</div></div>`;
-    const openAlbum = () => go('gallery',album.category);
-    card.querySelector('.album-cover').onclick = card.querySelector('.open-album').onclick = openAlbum;
-    if (album.definition) {
-      card.querySelector('.edit-album').onclick = () => edit('category',album.category,album.description);
-      card.querySelector('.remove-album').onclick = () => {
-        if (confirm('Remove this album definition? Its existing photographs will remain available.')) action(() => api('category',album.category,'',true));
-      };
-    }
-    if (album.person) card.querySelector('.export-album').onclick = () => action(() => api('export','people',[album.person],revision));
-    if (cover.manual) card.querySelector('.reset-cover').onclick = () => action(() => api('cover',album.key,null,revision));
-    if (cover.key != null) previews.push({holder:card.querySelector('.album-cover'),key:cover.key,name:album.name});
-    else if (count) card.querySelector('.album-cover span').textContent = 'Cover unavailable';
+  if(state.counts.Family)albums.push({name:'Family',key:'category:Family',category:'Family',description:'Photos organized by an earlier SmartSort version.'});
+  $('categoryCards').replaceChildren(...albums.map(album=>{
+    const cover=state.album_covers?.[album.key] || {}, count=album.count ?? cover.count ?? (album.person?state.family_counts[album.person]:state.counts[album.category]) ?? 0;
+    const card=document.createElement('article');card.className='panel album-card';
+    card.innerHTML=`<button class="album-cover" title="Open ${esc(album.name)}"><span>${count?'Loading cover…':'No photos yet'}</span></button><div class="album-body"><div class="row"><h2>${album.pinned?'★ ':''}${esc(album.name)}</h2><div class="spacer"></div><small>${Number(count).toLocaleString()}</small></div><p class="muted">${esc(album.description || 'Your photo collection.')}</p><div class="row"><button class="open-album">Open album</button>${album.managed?'<button class="manage-album" data-write aria-label="Album options">Manage…</button>':''}${album.person?'<button class="export-album" data-write>Export…</button>':''}${cover.manual?'<button class="reset-cover quiet" data-write>Auto cover</button>':''}</div></div>`;
+    card.querySelector('.album-cover').onclick=card.querySelector('.open-album').onclick=()=>go('gallery',album.category);
+    if(album.managed){attachAlbumMenu(card,album.category);card.querySelector('.manage-album').onclick=event=>openAlbumMenu(event,album.category);}
+    if(album.person)card.querySelector('.export-album').onclick=()=>action(()=>api('export','people',[album.person],revision));
+    if(cover.manual)card.querySelector('.reset-cover').onclick=()=>action(()=>api('cover',album.key,null,revision));
+    if(cover.key!=null)previews.push({holder:card.querySelector('.album-cover'),key:cover.key,name:album.name});
+    else if(count)card.querySelector('.album-cover span').textContent='Cover unavailable';
     return card;
   }));
-  controls();
-  let cursor = 0;
-  await Promise.all(Array.from({length:Math.min(4,previews.length)},async () => {
-    while (cursor < previews.length && token === albumToken) {
-      const {holder,key,name} = previews[cursor++];
-      let image = null;
-      try { image = await api('image',key,revision,false); } catch (_) {}
-      if (token !== albumToken || revision !== state.revision || !holder.isConnected) return;
-      if (image) { const img = document.createElement('img'); img.src=image.src; img.alt=name+' album cover'; holder.replaceChildren(img); }
-      else holder.textContent = 'Cover unavailable';
-    }
+  if(!albums.length)$('categoryCards').innerHTML='<div class="panel"><h2>A collection of your own</h2><p class="muted">Create your first album, name a discovery, or add starter albums in Settings.</p></div>';
+  controls();let cursor=0;
+  await Promise.all(Array.from({length:Math.min(4,previews.length)},async()=>{
+    while(cursor<previews.length&&token===albumToken){const {holder,key,name}=previews[cursor++];let image=null;try{image=await api('image',key,revision,false);}catch(_){}
+      if(token!==albumToken||revision!==state.revision||!holder.isConnected)return;
+      if(image){const img=document.createElement('img');img.src=image.src;img.alt=name+' album cover';holder.replaceChildren(img);}else holder.textContent='Cover unavailable';}
   }));
 }
 
@@ -2340,46 +2804,26 @@ async function previewRestore() {
 }
 
 async function renderDiscoveries() {
-  const token = ++discoveryToken, revision = state.revision;
-  const allGroups = Object.entries(state.groups).filter(([,count]) => count > 0);
-  const pages = Math.max(1,Math.ceil(allGroups.length / DISCOVERY_PAGE_SIZE));
-  discoveryPageIndex = Math.max(1,Math.min(discoveryPageIndex,pages));
-  const groups = allGroups.slice((discoveryPageIndex-1)*DISCOVERY_PAGE_SIZE,discoveryPageIndex*DISCOVERY_PAGE_SIZE);
-  $('discoveryEmpty').classList.toggle('hidden',allGroups.length > 0);
-  $('discoveryPaging').classList.toggle('hidden',pages <= 1);
-  $('discoveryPageLabel').textContent = `${discoveryPageIndex} / ${pages}`;
-  $('discoveryPrev').disabled = discoveryPageIndex === 1;
-  $('discoveryNext').disabled = discoveryPageIndex === pages;
-  const previews = [];
-  $('discoveryCards').replaceChildren(...groups.map(([id,count]) => {
-    const hints = state.suggestions[id] || [], top = hints[0];
-    const confident = top && ['strong','possible'].includes(top.level);
-    const promotable = /^cluster_\d+$/.test(id);
-    const card = document.createElement('article'); card.className = 'panel discovery-card';
-    card.innerHTML = `<div class="discovery-cover"></div><div class="row"><div><h2>${esc(groupTitle(id))}</h2><small>${count} photos · ${confident ? 'suggested album' : 'ready to explore'}</small></div></div><div class="suggestions">${hints.length ? hints.slice(0,3).map(hint => `<div><span>${esc(pretty(hint.name))}</span><span class="evidence ${esc(hint.level)}">${esc(hint.level === 'low' ? 'Low evidence' : hint.level === 'strong' ? 'Strong suggestion' : 'Possible')}</span></div>`).join('') : '<small>No suggestion yet. Refresh names or choose your own.</small>'}</div><div class="row"><button>Review photos</button>${promotable ? '<button data-write class="primary">'+(confident ? 'Use suggestion' : 'Name album')+'</button><button data-write class="quiet">Rename…</button>' : ''}</div>`;
-    const buttons = card.querySelectorAll('button');
-    buttons[0].onclick = () => go('gallery','Others',id);
-    if (promotable) {
-      buttons[1].onclick = () => confident ? action(() => api('promote',id,top.name,top.name)) : edit('promote','','',id);
-      buttons[2].onclick = () => edit('promote',confident ? top.name : '',confident ? top.name : '',id);
-    }
-    for (const key of state.group_previews[id] || []) {
-      const holder = document.createElement('div'); holder.className = 'discovery-thumb';
-      card.querySelector('.discovery-cover').append(holder); previews.push({holder,key});
-    }
+  const token=++discoveryToken,revision=state.revision;
+  const allGroups=Object.entries(state.groups).filter(([,count])=>count>0),pages=Math.max(1,Math.ceil(allGroups.length/DISCOVERY_PAGE_SIZE));
+  discoveryPageIndex=Math.max(1,Math.min(discoveryPageIndex,pages));
+  const groups=allGroups.slice((discoveryPageIndex-1)*DISCOVERY_PAGE_SIZE,discoveryPageIndex*DISCOVERY_PAGE_SIZE);
+  $('discoveryEmpty').classList.toggle('hidden',allGroups.length>0);$('discoveryPaging').classList.toggle('hidden',pages<=1);
+  $('discoveryPageLabel').textContent=`${discoveryPageIndex} / ${pages}`;$('discoveryPrev').disabled=discoveryPageIndex===1;$('discoveryNext').disabled=discoveryPageIndex===pages;
+  const previews=[];
+  $('discoveryCards').replaceChildren(...groups.map(([id,count])=>{
+    const hints=usefulSuggestions(id),top=hints[0],promotable=/^cluster_\d+$/.test(id),faces=state.people_hints?.[id]||{};
+    const faceNote=faces.checked?`${Number(faces.checked)} of ${Number(faces.total||count)} photos checked · faces found in ${Number(faces.photos_with_faces||0)}. Review who appears before creating a person.`:'Faces have not been checked in this group yet.';
+    const card=document.createElement('article');card.className='panel discovery-card';
+    card.innerHTML=`<div class="discovery-cover"></div><div class="row"><div><h2>${esc(groupTitle(id))}</h2><small>${count} photos · ${faces.kind==='people'?'people to review':top?'suggested album':'ready to explore'}</small></div></div><div class="suggestions">${hints.length?hints.slice(0,3).map(hint=>`<div><span>${esc(pretty(hint.name))}</span><span class="evidence ${esc(hint.level)}">${hint.level==='strong'?'Strong suggestion':'Possible'}</span></div>`).join(''):'<small>No clear name yet. Choose a name or analyze the photos.</small>'}</div><p class="face-note">${esc(faceNote)}</p><div class="row"><button class="review-discovery">Review photos</button>${promotable?'<button class="name-discovery" data-write>'+(top?'Name album…':'Create album…')+'</button>':''}<button class="people-discovery" data-write>People…</button>${!faces.checked||faces.checked<count?'<button class="check-discovery quiet" data-write>Check faces</button>':''}</div>`;
+    card.querySelector('.review-discovery').onclick=()=>go('gallery','Others',id);
+    if(promotable)card.querySelector('.name-discovery').onclick=()=>edit('promote',top?.name||'',top?.name||'',id);
+    card.querySelector('.people-discovery').onclick=()=>openDiscoveryPeople(id);
+    const check=card.querySelector('.check-discovery');if(check)check.onclick=()=>action(()=>api('analyze_people',id,revision));
+    for(const key of state.group_previews[id]||[]){const holder=document.createElement('div');holder.className='discovery-thumb';card.querySelector('.discovery-cover').append(holder);previews.push({holder,key});}
     return card;
-  }));
-  controls();
-  let cursor = 0;
-  await Promise.all(Array.from({length:Math.min(4,previews.length)},async () => {
-    while (cursor < previews.length && token === discoveryToken) {
-      const {holder,key} = previews[cursor++];
-      let image = null;
-      try { image = await api('image',key,revision,false); } catch (_) {}
-      if (token !== discoveryToken || revision !== state.revision || !holder.isConnected) return;
-      if (image) { const img = document.createElement('img'); img.src = image.src; img.alt = 'Group preview'; holder.append(img); }
-    }
-  }));
+  }));controls();let cursor=0;
+  await Promise.all(Array.from({length:Math.min(4,previews.length)},async()=>{while(cursor<previews.length&&token===discoveryToken){const {holder,key}=previews[cursor++];let image=null;try{image=await api('image',key,revision,false);}catch(_){}if(token!==discoveryToken||revision!==state.revision||!holder.isConnected)return;if(image){const img=document.createElement('img');img.src=image.src;img.alt='Group preview';holder.append(img);}}}));
 }
 
     function renderFamily() {
@@ -2390,7 +2834,7 @@ async function renderDiscoveries() {
         const card = document.createElement('div');
         card.className = 'panel';
         const avatar = member.preview ? `<img class="member-face" src="${esc(member.preview)}" alt="Reference face">` : '<div class="member-face">♡</div>';
-        card.innerHTML = `<div class="row">${avatar}<div style="min-width:0;flex:1"><div class="member-name">${esc(member.name)}</div><small>${state.family_counts[member.id] || 0} photos</small></div></div><div class="member-status ${member.active ? '' : 'inactive'}">${member.references} references · ${member.active ? 'Ready' : 'Needs at least 3 to recognize'}</div><div class="row"><button>View photos</button><button data-write>Manage references</button><button class="export-person" data-write>Export…</button></div>`;
+        card.innerHTML = `<div class="row">${avatar}<div style="min-width:0;flex:1"><div class="member-name">${esc(member.name)}</div><small>${state.family_counts[member.id] || 0} photos</small></div></div><div class="member-status ${member.active ? '' : 'inactive'}">${member.references} references · ${member.active ? 'Ready' : 'Needs at least 2 to recognize'}</div><div class="row"><button>View photos</button><button data-write>Manage references</button><button class="export-person" data-write>Export…</button></div>`;
         const [album, manage] = card.querySelectorAll('button');
         album.onclick = () => go('gallery', 'family:' + member.id);
         manage.onclick = () => openProfile(member.id);
@@ -2400,7 +2844,7 @@ async function renderDiscoveries() {
       controls();
     }
 
-    async function openEnrollment(memberId = null) {
+    async function openEnrollment(memberId = null, deferred = false) {
       if (state?.busy) return;
       enrollmentTarget = memberId;
       enrollmentData = null;
@@ -2416,7 +2860,7 @@ async function renderDiscoveries() {
       if ($('familyProfile').open) $('familyProfile').close();
       if (!$('familyEnrollment').open) $('familyEnrollment').showModal();
       controls();
-      await loadEnrollment();
+      if(!deferred) await loadEnrollment();
     }
 
     async function loadEnrollment() {
@@ -2479,13 +2923,13 @@ async function renderDiscoveries() {
         const member = response.member;
         $('profileTitle').textContent = member.name;
         if (document.activeElement !== $('profileName')) $('profileName').value = member.name;
-        $('profileStatus').textContent = `${member.references} / 24 references. ` + (member.active ? 'Ready. 7–9 varied photos are a good starting set.' : 'Inactive: add references to reach the 3-photo minimum.');
+        $('profileStatus').textContent = `${member.references} / 24 references. ` + (member.active ? 'Ready. 7–9 varied photos are a good starting set.' : 'Inactive: add references to reach the 2-photo minimum.');
         $('profileStatus').classList.toggle('warning', !member.active);
         $('profileReferences').replaceChildren(...response.references.map(reference => {
           const card = document.createElement('div'); card.className = 'reference-card';
           card.innerHTML = `${reference.thumbnail ? `<img src="${esc(reference.thumbnail)}" alt="Saved reference face">` : '<p>No preview</p>'}<button data-write>Remove</button>`;
           card.querySelector('button').onclick = () => {
-            if (!confirm('Remove this reference? Recognition pauses if fewer than 3 references remain.')) return;
+            if (!confirm('Remove this reference? Recognition pauses if fewer than 2 references remain.')) return;
             action(async () => { await api('remove_family_reference', memberId, reference.id); await loadProfile(memberId); });
           };
           return card;
@@ -2706,14 +3150,14 @@ $('restoreConfirm').onclick = () => action(async () => {
 
 // Albums, discovery suggestions, and regrouping.
 $('promote').onclick = () => {
-  const hint = state.suggestions[group]?.[0];
+  const hint = usefulSuggestions(group)[0];
   const name = hint && ['strong','possible'].includes(hint.level) ? hint.name : '';
   edit('promote',name,name);
 };
 $('editClose').onclick = () => $('edit').close();
 $('editSave').onclick = () => action(async () => {
   if (editMode === 'promote') await api('promote',editGroup,$('editName').value,$('editDesc').value);
-  else await api('category',$('editName').value,$('editDesc').value,false);
+  else await api('preview_category',editOriginal?'edit':'create',$('editName').value,{description:$('editDesc').value},editRevision);
   $('edit').close();
 });
 $('refreshSuggestions').onclick = () => action(() => api('refresh_suggestions'));
@@ -2804,8 +3248,11 @@ $('contextFavorite').onclick = () => { hideContext(); favoriteSelection(); };
 $('contextMove').onclick = () => { hideContext(); openMovePicker(); };
 $('contextPeople').onclick = () => { hideContext(); if (result) openPeopleEditor([...selected],result.revision); };
 $('contextReference').onclick = () => { hideContext(); if (result) chooseReferenceMember(activeItem,result.revision); };
-document.addEventListener('click',event => { if (!event.target.closest('#contextMenu')) hideContext(); });
+document.addEventListener('click',event => { if (!event.target.closest('#contextMenu,#albumMenu,.manage-album')) hideContext(); });
 document.addEventListener('keydown',event => {
+  if(event.key==='F11') {event.preventDefault();api('fullscreen').catch(error=>toast(error.message||String(error)));return;}
+  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='b'&&!document.querySelector('dialog[open]')){event.preventDefault();toggleSidebar();return;}
+  if((event.ctrlKey||event.metaKey)&&event.shiftKey&&event.key.toLowerCase()==='f'&&!document.querySelector('dialog[open]')){event.preventDefault();toggleFocus();return;}
   if ($('preview').open) {
     if (event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); }
     if (event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); }
@@ -2823,6 +3270,40 @@ document.addEventListener('keydown',event => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); $('search').focus(); }
 });
 
+$('categoryCancel').onclick=()=>$('categoryDialog').close();
+$('categoryDisposition').onchange=()=>{$('categoryTargetField').classList.toggle('hidden',$('categoryDisposition').value!=='category');};
+$('categoryPreview').onclick=()=>action(async()=>{const ctx=categoryContext;if(!ctx)return;const options={};if(ctx.operation==='rename')options.new_name=$('categoryNewName').value.trim();if(ctx.operation==='merge')options.target=$('categoryTarget').value;if(ctx.operation==='delete'){options.disposition=$('categoryDisposition').value;if(options.disposition==='category')options.target=$('categoryTarget').value;}await api('preview_category',ctx.operation,ctx.name,options,ctx.revision);$('categoryDialog').close();});
+$('operationClose').onclick=()=>$('operationDialog').close();
+$('operationDialog').addEventListener('close',()=>operationPlan=null);
+$('operationApply').onclick=()=>action(async()=>{const plan=operationPlan;if(!plan)return;await api('apply_operation',plan.token,plan.revision);$('operationDialog').close();});
+$('hideEmptyAlbums').onchange=()=>action(()=>api('category_preferences',state.revision,null,null,$('hideEmptyAlbums').checked));
+$('keepEmptyAlbums').onclick=()=>action(async()=>{await api('preferences',{categories_onboarded:true});$('starterAlbums').classList.add('hidden');});
+$('addStarterAlbums').onclick=()=>action(()=>api('preview_category','reset_defaults','',{},state.revision));
+$('restoreDefaults').onclick=()=>action(()=>api('preview_category','reset_defaults','',{},state.revision));
+$('prepareModels').onclick=()=>action(()=>api('offline','prepare'));
+$('verifyModels').onclick=()=>action(()=>api('offline','verify'));
+$('strictOffline').onchange=()=>action(()=>api('offline','mode',$('strictOffline').checked));
+$('importLegacy').onclick=()=>action(()=>api('preview_library_change','legacy',state.revision));
+$('relocateLibrary').onclick=()=>{if(confirm('First move or copy your entire organized photo folder to its new location. SmartSort will verify its managed photos before updating paths. Choose that new folder now?'))action(()=>api('preview_library_change','relocate',state.revision));};
+$('groupPeople').onclick=()=>openDiscoveryPeople(group);
+$('discoveryPeopleClose').onclick=()=>$('discoveryPeopleDialog').close();
+$('discoveryPeopleDialog').addEventListener('close',()=>{discoveryPhotoToken++;});
+$('discoveryPeopleMode').onchange=()=>{discoveryPeopleSelection.clear();$('discoveryConfirmPerson').checked=false;updateDiscoveryControls();loadDiscoveryPhotos();};
+$('discoveryPerson').onchange=()=>{$('discoveryConfirmPerson').checked=false;updateDiscoveryControls();};
+$('discoveryConfirmPerson').onchange=()=>updateDiscoveryControls();
+$('discoverySelectPage').onclick=()=>{const limit=$('discoveryPeopleMode').value==='tag'?5000:24;for(const item of discoveryPhotoResult?.items||[]){if(discoveryPeopleSelection.size>=limit)break;discoveryPeopleSelection.add(item.id);}renderDiscoveryPhotoChecks();};
+$('discoveryClear').onclick=()=>{discoveryPeopleSelection.clear();renderDiscoveryPhotoChecks();};
+$('discoveryPhotosPrev').onclick=()=>{discoveryPeopleContext.page--;loadDiscoveryPhotos();};
+$('discoveryPhotosNext').onclick=()=>{discoveryPeopleContext.page++;loadDiscoveryPhotos();};
+$('discoveryPeopleContinue').onclick=()=>action(async()=>{const ctx=discoveryPeopleContext,keys=[...discoveryPeopleSelection],mode=$('discoveryPeopleMode').value,member=mode==='new'?null:$('discoveryPerson').value;if(!ctx||!keys.length||ctx.revision!==state.revision)return;if(mode==='tag'){if(!$('discoveryConfirmPerson').checked)return;await api('add_discovery_person',ctx.group,keys,ctx.revision,member);$('discoveryPeopleDialog').close();}else{$('discoveryPeopleDialog').close();await openEnrollment(member,true);await api('references_from_discovery',ctx.group,keys,ctx.revision,member);await loadEnrollment();}});
+
+$('sidebarToggle').onclick=toggleSidebar;
+$('focusToggle').onclick=$('settingsFocus').onclick=toggleFocus;
+$('fullscreenToggle').onclick=()=>api('fullscreen').catch(error=>toast(error.message||String(error)));
+$('resetLayout').onclick=()=>{sidebarWidth=228;inspectorWidth=280;applyLayout(true);};
+document.querySelectorAll('[data-sidebar-mode]').forEach(button=>button.onclick=()=>{sidebarMode=button.dataset.sidebarMode;if(sidebarMode!=='hidden')lastSidebarMode=sidebarMode;focusMode=false;applyLayout(true);});
+document.querySelectorAll('[data-section]').forEach(button=>button.onclick=()=>{collapsedSections[button.dataset.section]=!collapsedSections[button.dataset.section];applyLayout(true);});
+setupResize('sidebarResize','sidebar');setupResize('inspectorResize','inspector');
 window.addEventListener('pywebviewready',() => { poll(); setInterval(poll,600); });
 
   </script>
@@ -2836,12 +3317,13 @@ def main():
     try:
         import webview
         bridge = Bridge()
-        window = webview.create_window("SmartSort 1.5.0", html=HTML, width=1440, height=940, min_size=(850, 650))
+        window = webview.create_window(f"SmartSort {VERSION}", html=HTML, width=1440, height=940, min_size=(850, 650))
         bridge._window = window
         # Do not pass js_api=bridge: its engine and filesystem helpers are private.
         window.expose(
             bridge.state, bridge.choose, bridge.set_output, bridge.scan, bridge.cancel,
-            bridge.gallery, bridge.image, bridge.move, bridge.category, bridge.promote,
+            bridge.gallery, bridge.image, bridge.move, bridge.promote,
+            bridge.preview_category, bridge.apply_operation, bridge.category_preferences,
             bridge.refresh_library, bridge.recluster, bridge.merge,
             bridge.choose_family_references, bridge.enrollment, bridge.save_family,
             bridge.family_details, bridge.family_change, bridge.remove_family_reference,
@@ -2851,7 +3333,9 @@ def main():
             bridge.reference_from_photo, bridge.retry_failed,
             bridge.describe, bridge.analyze_discoveries, bridge.edit_description, bridge.similar_photos,
             bridge.preview_rename, bridge.rename, bridge.cover, bridge.export, bridge.activity,
-            bridge.backup, bridge.preview_restore, bridge.restore,
+            bridge.backup, bridge.preview_restore, bridge.restore, bridge.fullscreen,
+            bridge.discovery_photos, bridge.references_from_discovery, bridge.add_discovery_person,
+            bridge.analyze_people, bridge.offline, bridge.preview_library_change,
         )
 
         def closing():
@@ -2861,7 +3345,10 @@ def main():
             return True
 
         window.events.closing += closing
-        webview.start(gui="edgechromium" if os.name == "nt" else None, debug=False)
+        renderer_storage = bridge.engine.data_dir / "webview"
+        renderer_storage.mkdir(parents=True, exist_ok=True)
+        webview.start(gui="edgechromium" if os.name == "nt" else None, debug=False,
+                      storage_path=str(renderer_storage))
         return 0
     except Exception as exc:
         message = f"SmartSort could not start:\n{exc}\n\nRun app.py from your prepared virtual environment with engine.py beside it."

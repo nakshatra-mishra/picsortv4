@@ -1,4 +1,4 @@
-"""SmartSort 1.5: local photo intelligence and reversible library management.
+"""SmartSort 1.5.1: local photo intelligence and reversible library management.
 
 Run app.py for the desktop interface. This module never deletes input photographs.
 Models load lazily. Optional native Florence-2 captioning uses Transformers 4.57.3.
@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import sys
 import stat
 import tempfile
 import threading
@@ -24,18 +25,18 @@ import time
 import uuid
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, closing
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, features as PillowFeatures
 
-VERSION = "1.5.0"
-VALID_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif")
+VERSION = "1.5.1"
+VALID_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif")
 CATEGORIES_FILE = "categories.json"
 UNCATEGORIZED = "Uncategorized (Others)"
 MAX_SCAN_IMAGES = 5000
 MAX_CLUSTER_IMAGES = 5000
-MIN_FAMILY_REFERENCES = 3
+MIN_FAMILY_REFERENCES = 2
 MAX_FAMILY_REFERENCES = 24
 FACE_THRESHOLD = 0.50
 FACE_MARGIN = 0.08
@@ -63,10 +64,22 @@ except ImportError:
     HEIF_AVAILABLE = False
 
 
+try:
+    AVIF_AVAILABLE = ('avif' in PillowFeatures.get_supported_modules()
+                      and bool(PillowFeatures.check_module('avif')))
+except (AttributeError, ValueError, ImportError):
+    AVIF_AVAILABLE = False
+
+
 def open_rgb(path):
     """Return a detached, EXIF-oriented RGB image; the caller closes the result."""
     if Path(path).suffix.lower() in (".heic", ".heif") and not HEIF_AVAILABLE:
         raise RuntimeError("HEIC/HEIF needs pillow-heif. Run: python -m pip install pillow-heif")
+    if Path(path).suffix.lower() == '.avif' and not AVIF_AVAILABLE:
+        if getattr(sys, 'frozen', False):
+            raise RuntimeError('AVIF decoding is missing from this application installation. Repair or update SmartSort.')
+        raise RuntimeError('AVIF needs a Pillow build with AVIF decoding. In this environment run: '
+                           'python -m pip install "Pillow>=11.3"')
     with Image.open(path) as original:
         oriented = ImageOps.exif_transpose(original)
         try:
@@ -1146,6 +1159,8 @@ class EngineFeatures:
                                            (key, digest, match['member_id'], float(match['score'])))
                 elif kind == 'near_duplicate':
                     report['errors'] = self._undo_near_action(db, output, payload, cancel_event)['errors']
+                elif kind == 'category_change':
+                    report['errors'] = self._undo_category_change(db, output, payload, cancel_event)['errors']
                 elif kind == 'description':
                     report['errors'] = self._undo_description_action(db, output, payload)['errors']
                 elif kind in ('rename', 'album_cover'):
@@ -1241,7 +1256,7 @@ class VisualIntelligenceFeatures:
             if self.torch is not None and self.torch.cuda.is_available():
                 self.torch.cuda.empty_cache()
 
-    def _load_caption_model(self, event=None, force_cpu=False):
+    def _legacy_load_caption_model(self, event=None, force_cpu=False):
         _cancelled(event)
         try:
             import torch
@@ -1717,6 +1732,13 @@ class VisualIntelligenceFeatures:
                                                   budget=self.MAX_DISCOVERY_CAPTIONS, only_weak=False)
             except ScanCancelled:
                 report = dict(described=0, cached=0, errors=[], cancelled=True, caption_remaining=0)
+            if not report.get('cancelled'):
+                faces = self._safe_discovery_people(output, event=cancel_event, progress=progress_callback,
+                                                        budget=self.AUTO_FACE_DISCOVERY_LIMIT)
+                for name in ('face_photos_checked', 'face_cache_hits', 'face_remaining'):
+                    report[name] = faces.get(name, 0)
+                report['face_discovery_errors'] = faces.get('errors', [])
+                report['cancelled'] = bool(faces.get('cancelled'))
             report['warnings'] = list(self._run_warnings)
             return report
 
@@ -2591,6 +2613,7 @@ class PhotoManagementFeatures:
             if self._fingerprint(path) != plan['fingerprint'] or self.get_file_hash(path, cancel_event) != plan['digest']:
                 raise ValueError('The backup changed after its preview. Select it again.')
             output = Path(self.default_output()).expanduser().resolve()
+            self._check_runtime_restore_ready()
             with self._connect() as current:
                 for root, relative in current.execute('SELECT output_root,stage_relative FROM rename_moves'):
                     if self._safe_tracked_path(root, relative) is not None:
@@ -2607,9 +2630,11 @@ class PhotoManagementFeatures:
                                          (root, kind, label, created, json.dumps(dict(archived=True))))
                     restored.execute('DELETE FROM action_journal')
                     restored.execute('DELETE FROM rename_moves')
+                    self._archive_runtime_actions(restored)
                     restored.commit()
                 preferences = dict(details['preferences'])
                 preferences['output_folder'] = str(output)
+                preferences['strict_offline'] = self.strict_offline
                 (stage / 'preferences.json').write_bytes(self._backup_json(preferences))
                 # A full, separately kept metadata snapshot is ready before touching live metadata.
                 backup_name = 'SmartSort_before_restore_' + time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8] + '.zip'
@@ -2672,10 +2697,1566 @@ class PhotoManagementFeatures:
 
 # END V1_5 PHOTO MANAGEMENT
 
-class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, EngineFeatures):
+
+
+# BEGIN V1_5_1 FEATURES
+class OfflineFeatures:
+    """Portable runtime paths, verified local AI resources, and safe library rebinding."""
+
+    MODEL_SPECS = {'clip': {'repo': 'laion/CLIP-ViT-B-32-laion2B-s34B-b79K', 'revision': '1a25a446712ba5ee05982a381eed697ef9b435cf', 'files': [{'name': 'open_clip_config.json', 'size': 604, 'sha256': '4302a891b495ad0966d1e7eeff102b5f34a3f1e647e57a9198933f862d5f8ba7'}, {'name': 'open_clip_model.safetensors', 'size': 605143316, 'sha256': 'ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6'}, {'name': 'open_clip_pytorch_model.bin', 'size': 605219813, 'sha256': '1bd3c7172de5b207ceac554f5ab5266166f3b9baccc9af5989bc801016d080ad'}]}, 'florence': {'repo': 'florence-community/Florence-2-base-ft', 'revision': '0b03b6f15a4a211370fb204aee4e7dd48887ea37', 'files': [{'name': 'added_tokens.json', 'size': 22430, 'sha256': '1d75deda84dfa81fb6c09301f3fed00f9695059568bbb1403a6bf299cd84fc37'}, {'name': 'config.json', 'size': 2387, 'sha256': '2a4dfe9885d183da121f239ada734bd700ee6908b650a7a25ab32eb104fe1d7a'}, {'name': 'generation_config.json', 'size': 292, 'sha256': '0251459c49cc358ac033b5d4b8569e61ac22bde5d76be404b97a44cfb33fb12e'}, {'name': 'merges.txt', 'size': 456318, 'sha256': '1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5'}, {'name': 'model.safetensors', 'size': 463178864, 'sha256': 'ab06dea66b16d5e54513256d64854be2194443452fd0d84353b40a278bf87d42'}, {'name': 'preprocessor_config.json', 'size': 603, 'sha256': '1396ec5a0a7adfe1c04fb777b09e8ba753be6dbb5868212ab3c3ef39d91fe031'}, {'name': 'processor_config.json', 'size': 2264, 'sha256': 'cd0e3bf41a39b1276503fbd273bc03b9afc70d7a15ea681a92a1b4b77f858ee6'}, {'name': 'special_tokens_map.json', 'size': 146627, 'sha256': '72ff172dc769bc1551b1b4211628ce3271643bc60379e4da45d85a9be9332c39'}, {'name': 'tokenizer.json', 'size': 3748144, 'sha256': '3ad7001f773409abe6bba33eac92662611a73d72f459bda2f00d2a221dd31ce4'}, {'name': 'tokenizer_config.json', 'size': 197922, 'sha256': 'cb5f80bd9afa767bb1bb798ee5f0a79eae45239b8e72506166b4218175a16723'}, {'name': 'vocab.json', 'size': 798293, 'sha256': 'ed19656ea1707df69134c4af35c8ceda2cc9860bf2c3495026153a133670ab5e'}]}}
+
+    BPE_SPEC = {'name': 'bpe_simple_vocab_16e6.txt.gz', 'size': 1356917,
+                'sha256': '924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a'}
+
+    @staticmethod
+    @contextmanager
+    def _runtime_sqlite(path, readonly=False):
+        target = Path(path).resolve()
+        db = sqlite3.connect(target.as_uri() + '?mode=ro' if readonly else str(target),
+                             uri=readonly, timeout=15)
+        try:
+            db.execute('PRAGMA busy_timeout=15000')
+            if readonly:
+                db.execute('PRAGMA query_only=ON')
+                db.execute('PRAGMA trusted_schema=OFF')
+            yield db
+            if not readonly:
+                db.commit()
+        except Exception:
+            if not readonly:
+                db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def default_data_directory():
+        import sys
+        override = os.environ.get('SMARTSORT_DATA_DIR')
+        if override:
+            value = Path(override).expanduser()
+            if not value.is_absolute():
+                raise ValueError('SMARTSORT_DATA_DIR must be an absolute directory.')
+            return value.resolve()
+        if os.name == 'nt':
+            base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+        elif sys.platform == 'darwin':
+            base = Path.home() / 'Library' / 'Application Support'
+        else:
+            base = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
+        return (base / 'SmartSort').resolve()
+
+    def _setup_runtime(self, data_dir=None, resource_dir=None, offline=None):
+        import sys
+        self.is_packaged = bool(getattr(sys, 'frozen', False))
+        self.app_dir = Path(sys.executable).resolve().parent if self.is_packaged else Path(__file__).resolve().parent
+        self.resource_dir = Path(resource_dir or getattr(sys, '_MEIPASS', self.app_dir)).resolve()
+        self.data_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else self.default_data_directory()
+        self._runtime_notices = []
+        self._asset_hash_cache = {}
+        self._relocation_previews = {}
+        self._legacy_previews = {}
+        self.data_dir.parent.mkdir(parents=True, exist_ok=True)
+        if data_dir is None and not self.is_packaged and self.app_dir != self.data_dir:
+            legacy_exists = (self.app_dir / 'embeddings.db').is_file() or (self.app_dir / CATEGORIES_FILE).is_file()
+            empty = not self.data_dir.exists() or (self.data_dir.is_dir() and not any(self.data_dir.iterdir()))
+            if legacy_exists and empty:
+                stage = Path(tempfile.mkdtemp(prefix='.smartsort-migrate-', dir=str(self.data_dir.parent)))
+                try:
+                    self._stage_legacy_files(self.app_dir, stage)
+                    _atomic_json(stage / 'migration_v1_5_1.json', dict(source=str(self.app_dir), created=time.time(), version=VERSION))
+                    if self.data_dir.exists():
+                        self.data_dir.rmdir()
+                    os.replace(stage, self.data_dir)
+                    self._runtime_notices.append('Existing application data was copied to your writable SmartSort data folder. The old files were preserved.')
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with tempfile.NamedTemporaryFile(prefix='.write-check-', dir=str(self.data_dir)) as probe:
+                probe.write(b'SmartSort storage check')
+                probe.flush()
+        except OSError as exc:
+            raise OSError(f'SmartSort cannot write application data in {self.data_dir}. Choose a writable SMARTSORT_DATA_DIR. {exc}') from exc
+        preferences = {}
+        try:
+            value = json.loads((self.data_dir / 'preferences.json').read_text(encoding='utf-8'))
+            if isinstance(value, dict):
+                preferences = value
+        except (OSError, ValueError):
+            pass
+        self.strict_offline = bool(self.is_packaged or (preferences.get('strict_offline', False) if offline is None else offline))
+        self.models_dir = self.data_dir / 'model_assets'
+
+    def _model_roots(self):
+        roots = [self.resource_dir / 'models', self.app_dir / 'models', self.models_dir, self.data_dir / 'models']
+        return list(dict.fromkeys(p.resolve() for p in roots))
+
+    def _asset_valid(self, path, spec, verify=False, event=None):
+        try:
+            path = Path(path)
+            if not path.is_file() or path.is_symlink():
+                return False, 'missing'
+            stamp = self._fingerprint(path)
+            if path.stat().st_size != spec['size']:
+                return False, 'wrong size'
+            key = (str(path), stamp, spec['sha256'])
+            if self._asset_hash_cache.get(key):
+                return True, 'verified'
+            if verify:
+                if self.get_file_hash(path, event) != spec['sha256'] or self._fingerprint(path) != stamp:
+                    return False, 'checksum mismatch'
+                self._asset_hash_cache[key] = True
+                # Keep only bounded verification entries; old fingerprints expire.
+                if len(self._asset_hash_cache) > 128:
+                    self._asset_hash_cache = {key: True}
+                return True, 'verified'
+            return True, 'present'
+        except (OSError, ValueError) as exc:
+            return False, str(exc)
+
+    def _component_specs(self, key):
+        if key == 'openclip':
+            rows = self.MODEL_SPECS['clip']['files']
+            common = [row for row in rows if row['name'] == 'open_clip_config.json'] + [self.BPE_SPEC]
+            return 'openclip', common, [row for row in rows if row['name'].endswith(('.safetensors', '.bin'))]
+        if key == 'florence':
+            return 'florence2', self.MODEL_SPECS['florence']['files'], []
+        name = 'face_detection_yunet_2023mar.onnx' if key == 'yunet' else 'face_recognition_sface_2021dec.onnx'
+        return 'faces', [dict(name=name, size=FACE_MODELS[name]['size'], sha256=FACE_MODELS[name]['sha256'])], []
+
+    def _local_component(self, key, verify=False, event=None):
+        folder, required, alternatives = self._component_specs(key)
+        problems = []
+        for root in self._model_roots():
+            directories = [root / folder]
+            if folder == 'faces':
+                directories.append(root)  # V1.5 face models are flat and remain reusable.
+            for directory in directories:
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                chosen = list(required)
+                if alternatives:
+                    match = None
+                    for spec in alternatives:
+                        valid, _ = self._asset_valid(directory / spec['name'], spec, verify, event)
+                        if valid:
+                            match = spec
+                            break
+                    if match is None:
+                        problems.append(f'{directory.name}: checkpoint missing or invalid')
+                        continue
+                    chosen.append(match)
+                states = [self._asset_valid(directory / spec['name'], spec, verify, event) for spec in chosen]
+                if all(valid for valid, _ in states):
+                    return dict(path=directory, files=chosen,
+                                verified=all(state == 'verified' for _, state in states),
+                                checkpoint=directory / match['name'] if alternatives else None)
+                problems.append(f'{directory.name}: one or more resources are missing or invalid')
+        return dict(path=None, files=[], verified=False, checkpoint=None, error='; '.join(problems[:2]) or 'Local model files have not been prepared.')
+
+    def runtime_status(self, verify=False, cancel_event=None, progress_callback=None):
+        import sys
+        keys = [('openclip', 'OpenCLIP image and text model'), ('florence', 'Florence-2 descriptions'),
+                ('yunet', 'YuNet face detector'), ('sface', 'SFace recognition')]
+        rows = []
+        for index, (key, name) in enumerate(keys):
+            _cancelled(cancel_event)
+            found = self._local_component(key, bool(verify), cancel_event)
+            rows.append(dict(key=key, name=name, state='ready' if found['verified'] else 'present' if found['path'] else 'missing',
+                             ready=found['verified'], path=str(found['path'] or ''), error=found.get('error', '')))
+            if progress_callback:
+                progress_callback(index + 1, len(keys), 'Verifying local model resources')
+        packages = {}
+        for name in ['torch', 'torchvision', 'open_clip_torch', 'transformers', 'opencv-python', 'opencv-python-headless', 'Pillow', 'pillow-heif', 'pywebview']:
+            try:
+                packages[name] = importlib.metadata.version(name)
+            except importlib.metadata.PackageNotFoundError:
+                packages[name] = ''
+        installed = bool(packages['torch'] and packages['torchvision'] and packages['open_clip_torch'] and packages['transformers']
+                         and (packages['opencv-python'] or packages['opencv-python-headless']))
+        return dict(strict_offline=self.strict_offline, packaged=self.is_packaged,
+                    app_dir=str(self.app_dir), resource_dir=str(self.resource_dir), data_dir=str(self.data_dir),
+                    models_dir=str(self.models_dir), models=rows, packages=packages,
+                    offline_models_ready=all(row['ready'] for row in rows),
+                    storage_writable=os.access(self.data_dir, os.W_OK), runtime_packages_present=installed,
+                    python=sys.version.split()[0], warnings=['Model readiness verifies files. A clean Windows executable still needs its own deployment test.'])
+
+    def set_offline_mode(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('Offline mode must be true or false.')
+        if self.is_packaged and not enabled:
+            raise ValueError('This packaged edition runs with networking disabled.')
+        with self._exclusive():
+            self.set_preferences({'strict_offline': enabled})
+            self.strict_offline = enabled
+        return self.runtime_status()
+
+    def _missing_model(self, name):
+        suffix = 'Repair or reinstall the bundled model resources.' if self.is_packaged else 'Use Settings → Prepare offline models while online, then retry.'
+        return RuntimeError(f'{name} is not available in the local model folders. {suffix}')
+
+    def load_model(self, device=None):
+        requested = device or self.device_preference
+        if requested not in ('auto', 'cpu', 'cuda'):
+            raise ValueError('Device must be auto, cpu or cuda.')
+        self.device_preference = requested
+        if self.model is not None:
+            # The original method handles device switches; it cannot download when
+            # self.model is already loaded.
+            return self._legacy_load_model(requested)
+        found = self._local_component('openclip', verify=True)
+        if found['path'] is None:
+            if self.strict_offline:
+                raise self._missing_model('OpenCLIP')
+            return self._legacy_load_model(requested)
+        try:
+            import torch
+            import open_clip
+            from open_clip.tokenizer import SimpleTokenizer
+        except Exception as exc:
+            advice = 'Repair the SmartSort installation.' if self.is_packaged else 'Use your working environment with PyTorch, torchvision and open_clip_torch installed.'
+            raise RuntimeError(f'OpenCLIP runtime could not load. {advice} {exc}') from exc
+        self.torch = torch
+        target = 'cuda' if requested != 'cpu' and torch.cuda.is_available() else 'cpu'
+        if requested == 'cuda' and target != 'cuda':
+            raise RuntimeError('CUDA is unavailable; choose Automatic or CPU.')
+        if target == 'cuda':
+            self._park_caption_model()
+        if self.model_name != 'ViT-B-32' or self.pretrained != 'laion2b_s34b_b79k':
+            raise ValueError('This verified local bundle is for ViT-B-32/laion2b_s34b_b79k.')
+        # These are the original laion2b_s34b_b79k preprocessing values. A local
+        # checkpoint does not cause OpenCLIP to apply the named pretrained config.
+        config = json.loads((found['path'] / 'open_clip_config.json').read_text(encoding='utf-8'))
+        expected = config['model_cfg']
+        if open_clip.get_model_config(self.model_name) != expected:
+            raise RuntimeError('OpenCLIP architecture differs from the prepared bundle. Restore the supported package version.')
+        prep = config.get('preprocess_cfg', {})
+        kwargs = dict(pretrained=str(found['checkpoint']), pretrained_hf=False, load_weights_only=True,
+                      force_quick_gelu=False, image_mean=tuple(prep.get('mean', (.48145466, .4578275, .40821073))),
+                      image_std=tuple(prep.get('std', (.26862954, .26130258, .27577711))),
+                      image_interpolation=prep.get('interpolation', 'bicubic'), image_resize_mode=prep.get('resize_mode', 'shortest'))
+        try:
+            try:
+                self.model, _, self.preprocess = open_clip.create_model_and_transforms(self.model_name, device=target, **kwargs)
+            except RuntimeError as exc:
+                if target != 'cuda' or requested != 'auto':
+                    raise
+                self._warn(f'CUDA initialization failed; using CPU. {exc}')
+                target = 'cpu'
+                torch.cuda.empty_cache()
+                self.model, _, self.preprocess = open_clip.create_model_and_transforms(self.model_name, device=target, **kwargs)
+            self.tokenizer = SimpleTokenizer(bpe_path=str(found['path'] / self.BPE_SPEC['name']), context_length=77)
+            self.model.eval()
+            self.device = target
+            self._embedding_dim = getattr(getattr(self.model, 'visual', None), 'output_dim', None)
+            self.logger.info('Loaded verified local OpenCLIP on %s', target)
+        except Exception:
+            self.model = self.preprocess = self.tokenizer = None
+            raise
+
+    def _load_caption_model(self, event=None, force_cpu=False):
+        _cancelled(event)
+        if getattr(self, '_caption_model', None) is None:
+            found = self._local_component('florence', verify=True, event=event)
+            if found['path'] is None:
+                if self.strict_offline:
+                    raise self._missing_model('Florence-2')
+                return self._legacy_load_caption_model(event, force_cpu)
+            try:
+                import torch
+                from transformers import AutoProcessor, Florence2ForConditionalGeneration
+            except Exception as exc:
+                advice = 'Repair the SmartSort installation.' if self.is_packaged else 'Install transformers==4.57.3 in your working environment.'
+                raise RuntimeError(f'Caption support could not load. {advice} {exc}') from exc
+            self.torch = torch
+            target = 'cuda' if not force_cpu and self.device_preference != 'cpu' and torch.cuda.is_available() else 'cpu'
+            dtype = torch.float16 if target == 'cuda' else torch.float32
+            if target == 'cuda' and self.model is not None and self.device == 'cuda':
+                self.model.to('cpu')
+                self.device = 'cpu'
+                self._text_cache = None
+                torch.cuda.empty_cache()
+            processor = AutoProcessor.from_pretrained(str(found['path']), local_files_only=True,
+                                                     trust_remote_code=False, use_fast=False)
+            _cancelled(event)
+            model = Florence2ForConditionalGeneration.from_pretrained(str(found['path']), local_files_only=True,
+                    trust_remote_code=False, use_safetensors=True, dtype=dtype, attn_implementation='eager')
+            self._caption_processor, self._caption_model = processor, model.eval()
+            self._caption_model.to(device=target, dtype=dtype)
+            self._caption_device, self._caption_dtype = target, dtype
+            self._caption_error = ''
+            return self._caption_model, self._caption_processor
+        # Loaded models only use a device/dtype switch here, without any Hub access.
+        return self._legacy_load_caption_model(event, force_cpu)
+
+    def caption_status(self):
+        found = self._local_component('florence', verify=False)
+        try:
+            version = importlib.metadata.version('transformers')
+            available = tuple(int(x) for x in re.findall(r'\d+', version)[:2]) >= (4, 56)
+        except importlib.metadata.PackageNotFoundError:
+            version, available = '', False
+        loaded = getattr(self, '_caption_model', None) is not None
+        return dict(available=available, loaded=loaded, downloaded=loaded or found['path'] is not None,
+                    model='Florence-2 Base-ft', version=version, device=getattr(self, '_caption_device', 'cpu'),
+                    error=getattr(self, '_caption_error', ''), strict_offline=self.strict_offline)
+
+    def _ensure_face_models(self, event=None):
+        if self._face_recognizer is not None:
+            return
+        detector = self._local_component('yunet', verify=True, event=event)
+        recognizer = self._local_component('sface', verify=True, event=event)
+        if detector['path'] is None or recognizer['path'] is None:
+            if self.strict_offline:
+                raise self._missing_model('Face recognition')
+            return self._legacy_ensure_face_models(event)
+        try:
+            import cv2
+            yunet = cv2.FaceDetectorYN.create(str(detector['path'] / 'face_detection_yunet_2023mar.onnx'), '',
+                    (320, 320), score_threshold=.85, nms_threshold=.3, top_k=5000)
+            sface = cv2.FaceRecognizerSF.create(str(recognizer['path'] / 'face_recognition_sface_2021dec.onnx'), '')
+            self._cv, self._face_detector, self._face_recognizer = cv2, yunet, sface
+        except Exception as exc:
+            raise RuntimeError(f'The local face-recognition runtime could not load: {exc}') from exc
+
+    def _copy_prepared_asset(self, source, destination, spec, event=None):
+        _cancelled(event)
+        source = Path(source)
+        if not source.is_file() or source.stat().st_size != spec['size'] or self.get_file_hash(source, event) != spec['sha256']:
+            raise ValueError(f'Model resource failed its published checksum: {spec["name"]}')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        if self.get_file_hash(destination, event) != spec['sha256']:
+            raise OSError(f'The copied model resource failed verification: {spec["name"]}')
+
+    def prepare_offline_models(self, cancel_event=None, progress_callback=None):
+        """Create a complete local bundle; downloads occur only in permitted online mode."""
+        report = dict(prepared=0, models_dir=str(self.models_dir), errors=[], cancelled=False, ready=False)
+        with self._exclusive():
+            stage = Path(tempfile.mkdtemp(prefix='.model-assets-', dir=str(self.data_dir)))
+            try:
+                from huggingface_hub import hf_hub_download, try_to_load_from_cache
+                import open_clip.tokenizer as clip_tokenizer
+                jobs = []
+                for key in ('openclip', 'florence', 'yunet', 'sface'):
+                    local = self._local_component(key, verify=True, event=cancel_event)
+                    folder, required, alternatives = self._component_specs(key)
+                    if local['path'] is not None:
+                        jobs.extend((local['path'] / spec['name'], stage / folder / spec['name'], spec) for spec in local['files'])
+                        continue
+                    if key == 'openclip':
+                        specs = self.MODEL_SPECS['clip']
+                        weight = next(row for row in alternatives if row['name'].endswith('.safetensors'))
+                        cached_weight = None
+                        for item in alternatives:
+                            for revision in (specs['revision'], 'main'):
+                                cached = try_to_load_from_cache(specs['repo'], item['name'], revision=revision)
+                                if isinstance(cached, str) and Path(cached).is_file() and Path(cached).stat().st_size == item['size'] and self.get_file_hash(cached, cancel_event) == item['sha256']:
+                                    weight, cached_weight = item, Path(cached)
+                                    break
+                            if cached_weight:
+                                break
+                        for spec in required + [weight]:
+                            _cancelled(cancel_event)
+                            if progress_callback:
+                                progress_callback(report['prepared'], 16, f'Preparing OpenCLIP: {spec["name"]}')
+                            if spec['name'] == self.BPE_SPEC['name']:
+                                source = Path(clip_tokenizer.default_bpe())
+                            elif spec is weight and cached_weight:
+                                source = cached_weight
+                            else:
+                                source = Path(hf_hub_download(specs['repo'], spec['name'], revision=specs['revision'], local_files_only=self.strict_offline))
+                            jobs.append((source, stage / folder / spec['name'], spec))
+                    elif key == 'florence':
+                        specs = self.MODEL_SPECS['florence']
+                        for spec in required:
+                            _cancelled(cancel_event)
+                            if progress_callback:
+                                progress_callback(report['prepared'], 16, f'Preparing Florence-2: {spec["name"]}')
+                            source = Path(hf_hub_download(specs['repo'], spec['name'], revision=specs['revision'], local_files_only=self.strict_offline))
+                            jobs.append((source, stage / folder / spec['name'], spec))
+                    else:
+                        spec = required[0]
+                        source = stage / (spec['name'] + '.download')
+                        if self.strict_offline:
+                            raise self._missing_model('Face recognition')
+                        url = ('https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/' +
+                               FACE_MODELS[spec['name']]['directory'] + '/' + spec['name'])
+                        with urllib.request.urlopen(url, timeout=30) as incoming, source.open('xb') as outgoing:
+                            copied = 0
+                            while True:
+                                _cancelled(cancel_event)
+                                chunk = incoming.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                copied += len(chunk)
+                                if copied > spec['size']:
+                                    raise ValueError('The face-model download exceeded its expected size.')
+                                outgoing.write(chunk)
+                        jobs.append((source, stage / folder / spec['name'], spec))
+                manifest = dict(format='smartsort-model-bundle', version=1, created=time.time(), models={}, files={})
+                for index, (source, destination, spec) in enumerate(jobs):
+                    self._copy_prepared_asset(source, destination, spec, cancel_event)
+                    manifest['files'][destination.relative_to(stage).as_posix()] = dict(bytes=spec['size'], sha256=spec['sha256'])
+                    report['prepared'] += 1
+                    if progress_callback:
+                        progress_callback(index + 1, len(jobs), 'Copying and verifying local model resources')
+                for leftover in stage.glob('*.download'):
+                    leftover.unlink()
+                manifest['models'] = {key: dict(repo=spec['repo'], revision=spec['revision']) for key, spec in self.MODEL_SPECS.items()}
+                _atomic_json(stage / 'model_manifest.json', manifest)
+                _cancelled(cancel_event)
+                previous = None
+                if self.models_dir.exists():
+                    if self.models_dir.is_symlink() or not self.models_dir.is_dir():
+                        raise ValueError('The model assets location is not a regular directory.')
+                    allowed = {'openclip', 'florence2', 'faces', 'model_manifest.json'}
+                    if any(p.name not in allowed for p in self.models_dir.iterdir()):
+                        raise ValueError('The model assets folder contains unrelated files; choose a clean application data folder.')
+                    previous = self.models_dir.with_name('.models-previous-' + uuid.uuid4().hex)
+                    os.replace(self.models_dir, previous)
+                try:
+                    os.replace(stage, self.models_dir)
+                except Exception:
+                    if previous is not None:
+                        os.replace(previous, self.models_dir)
+                    raise
+                if previous is not None:
+                    shutil.rmtree(previous)
+                self._asset_hash_cache = {}
+                report['ready'] = self.runtime_status(verify=True, cancel_event=cancel_event)['offline_models_ready']
+            except ScanCancelled:
+                report['cancelled'] = True
+            except Exception as exc:
+                report['errors'].append(dict(path=str(self.models_dir), error=str(exc)))
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+        return report
+
+    def _after_metadata_restore(self):
+        VisualIntelligenceFeatures._after_metadata_restore(self)
+        self._text_cache = self._concept_cache = self._learned_vectors_cache = None
+        self._album_cover_cache = {}
+        self._category_previews = {}
+        self._legacy_previews = {}
+        self._relocation_previews = {}
+        self._rename_previews = {}
+        self._restore_previews = {}
+
+    def _initialize_offline_database(self, db):
+        db.execute('CREATE TABLE IF NOT EXISTS runtime_metadata (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+
+    def _legacy_details(self, source):
+        source = Path(source).expanduser().resolve()
+        if not source.is_dir() or source == self.data_dir:
+            raise ValueError('Choose the previous SmartSort application folder, not the current data folder.')
+        database = source / 'embeddings.db'
+        categories_file = source / CATEGORIES_FILE
+        if not database.is_file() and not categories_file.is_file():
+            raise ValueError('This folder has no SmartSort database or category definitions.')
+        categories, preferences = {}, {}
+        if categories_file.is_file():
+            categories = json.loads(categories_file.read_text(encoding='utf-8-sig'))
+            if not isinstance(categories, dict) or any(not isinstance(k, str) or sanitize_name(k) != k or not isinstance(v, str) for k, v in categories.items()):
+                raise ValueError('The previous category definitions are invalid.')
+        preferences_file = source / 'preferences.json'
+        if preferences_file.is_file():
+            preferences = json.loads(preferences_file.read_text(encoding='utf-8-sig'))
+            if not isinstance(preferences, dict) or len(json.dumps(preferences).encode()) > 65536:
+                raise ValueError('The previous preferences are invalid or too large.')
+        if not preferences.get('output_folder') and (source / 'sorted_output').is_dir():
+            preferences['output_folder'] = str((source / 'sorted_output').resolve())
+        counts = dict(people=0, categories=len(categories), photos_indexed=0)
+        if database.is_file():
+            if database.is_symlink() or database.stat().st_size > 512 * 1024 * 1024:
+                raise ValueError('The previous database is unavailable or larger than the supported metadata limit.')
+            with self._runtime_sqlite(database, readonly=True) as db:
+                objects = db.execute('SELECT type,name,sql FROM sqlite_master').fetchall()
+                if any(kind in ('view','trigger') or (sql and 'VIRTUAL TABLE' in sql.upper()) for kind, _, sql in objects):
+                    raise ValueError('The previous database contains unsupported objects.')
+                tables = {name for kind,name,_ in objects if kind == 'table'}
+                if not {'embeddings','outputs'}.issubset(tables):
+                    raise ValueError('This is not a supported SmartSort database.')
+                db.execute('SELECT model_key,file_hash,dimension,vector FROM embeddings LIMIT 0')
+                db.execute('SELECT output_root,file_hash,relative_path FROM outputs LIMIT 0')
+                if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise ValueError('The previous database failed its integrity check.')
+                counts['photos_indexed'] = db.execute('SELECT COUNT(*) FROM ' + ('output_files' if 'output_files' in tables else 'outputs')).fetchone()[0]
+                if 'family_members' in tables:
+                    counts['people'] = db.execute('SELECT COUNT(*) FROM family_members').fetchone()[0]
+                if 'category_ops' in tables and db.execute("SELECT 1 FROM category_ops WHERE phase NOT IN ('complete','restored') LIMIT 1").fetchone():
+                    raise ValueError('Finish Undo for the interrupted category change in the previous library before importing it.')
+                if 'rename_moves' in tables:
+                    for root, relative in db.execute('SELECT output_root,stage_relative FROM rename_moves'):
+                        if self._safe_tracked_path(root, relative) is not None:
+                            raise ValueError('Finish Undo for the interrupted rename in the previous library before importing it.')
+        return source, categories, preferences, counts
+
+    def _legacy_signature(self, source):
+        rows = []
+        for name in ('embeddings.db', 'embeddings.db-wal', CATEGORIES_FILE, 'preferences.json'):
+            path = Path(source) / name
+            rows.append((name, self._fingerprint(path) if path.exists() else None))
+        return hashlib.sha256(repr(rows).encode()).hexdigest()
+
+    def _stage_legacy_files(self, source, stage, event=None):
+        source, categories, preferences, counts = self._legacy_details(source)
+        before = self._legacy_signature(source)
+        stage = Path(stage)
+        stage.mkdir(parents=True, exist_ok=True)
+        if (source / 'embeddings.db').is_file():
+            with self._runtime_sqlite(source / 'embeddings.db', readonly=True) as original, self._runtime_sqlite(stage / 'embeddings.db') as destination:
+                version = original.execute('PRAGMA data_version').fetchone()[0]
+                original.backup(destination, pages=128, progress=lambda *_: _cancelled(event))
+                if original.execute('PRAGMA data_version').fetchone()[0] != version:
+                    raise OSError('The previous library changed during migration. Close its window and retry.')
+        else:
+            with self._runtime_sqlite(stage / 'embeddings.db'):
+                pass
+        _atomic_json(stage / CATEGORIES_FILE, categories)
+        _atomic_json(stage / 'preferences.json', preferences)
+        for name, spec in FACE_MODELS.items():
+            old_model = source / 'models' / name
+            if old_model.is_file() and not old_model.is_symlink() and old_model.stat().st_size == spec['size'] and self.get_file_hash(old_model, event) == spec['sha256']:
+                target = stage / 'models' / name
+                target.parent.mkdir(exist_ok=True)
+                shutil.copyfile(old_model, target)
+        if self._legacy_signature(source) != before:
+            raise OSError('The previous application data changed during migration. Close its window and retry.')
+        return dict(counts=counts, preferences=preferences, categories=categories)
+
+    def inspect_legacy_data(self, source, cancel_event=None):
+        with self._exclusive():
+            source, categories, preferences, counts = self._legacy_details(source)
+            _cancelled(cancel_event)
+            with self._connect() as db:
+                current_counts = self._backup_counts(db, self.categories)
+            token = uuid.uuid4().hex
+            self._legacy_previews = {token: dict(source=str(source), signature=self._legacy_signature(source), created=time.monotonic())}
+            return dict(token=token, name=source.name, source=str(source), counts=counts,
+                        current_counts=current_counts, replaces_existing=True,
+                        warnings=['Close the previous SmartSort window before importing.',
+                                  'This replaces the current app metadata after making a safety backup. Full photographs and model weights are not relocated.',
+                                  'The imported destination is preserved when available; old Undo history is retired.'])
+
+    def _archive_runtime_actions(self, db, root=None):
+        where = ' WHERE output_root=?' if root is not None else ''
+        args = (root,) if root is not None else ()
+        for output, kind, label, created in db.execute('SELECT output_root,kind,label,created FROM action_journal' + where, args).fetchall():
+            db.execute('INSERT INTO activity_events(output_root,kind,label,created,details) VALUES(?,?,?,?,?)',
+                       (output, kind, label, created, json.dumps(dict(archived=True))))
+        db.execute('DELETE FROM action_journal' + where, args)
+        for table in ('rename_moves','category_moves','category_ops'):
+            found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+            if not found:
+                continue
+            columns = {row[1] for row in db.execute('PRAGMA table_info("' + table + '")')}
+            if root is None:
+                db.execute('DELETE FROM "' + table + '"')
+            elif 'output_root' in columns:
+                db.execute('DELETE FROM "' + table + '" WHERE output_root=?', (root,))
+
+    def _check_runtime_restore_ready(self):
+        category_check = getattr(self, '_check_category_restore_ready', None)
+        if category_check:
+            category_check()
+        with self._connect() as db:
+            for root, relative in db.execute('SELECT output_root,stage_relative FROM rename_moves'):
+                if self._safe_tracked_path(root, relative) is not None:
+                    raise ValueError('Finish Undo for the interrupted rename before changing library metadata.')
+
+    def _restore_import_recovery(self):
+        marker = self.data_dir / 'legacy_import_pending.json'
+        if not marker.is_file():
+            return False
+        payload = json.loads(marker.read_text(encoding='utf-8'))
+        token = payload.get('token', '')
+        if not re.fullmatch(r'[0-9a-f]{32}', token):
+            raise ValueError('Invalid legacy-import recovery record; preserve the data folder for recovery.')
+        recovery = self.data_dir / 'migration_recovery' / token
+        if not (recovery / 'before.db').is_file():
+            raise OSError('The interrupted import needs its retained metadata recovery files.')
+        with self._runtime_sqlite(recovery / 'before.db', readonly=True) as source, self._connect() as live:
+            source.backup(live)
+        for name in (CATEGORIES_FILE, 'preferences.json'):
+            value = json.loads((recovery / ('before-' + name)).read_text(encoding='utf-8'))
+            _atomic_json(self.data_dir / name, value)
+        marker.unlink()
+        shutil.rmtree(recovery)
+        return True
+
+    def import_legacy_data(self, token, cancel_event=None, progress_callback=None):
+        plan = self._legacy_previews.get(str(token))
+        if not plan or time.monotonic() - plan['created'] > 600:
+            raise ValueError('The import preview expired. Select the previous folder again.')
+        with self._exclusive():
+            self._check_runtime_restore_ready()
+            source = Path(plan['source'])
+            if self._legacy_signature(source) != plan['signature']:
+                raise ValueError('The previous data changed after the preview. Select it again.')
+            token = uuid.uuid4().hex
+            recovery = self.data_dir / 'migration_recovery' / token
+            recovery.mkdir(parents=True)
+            marker = self.data_dir / 'legacy_import_pending.json'
+            try:
+                _cancelled(cancel_event)
+                details = self._stage_legacy_files(source, recovery / 'incoming', cancel_event)
+                if progress_callback:
+                    progress_callback(1, 3, 'Preparing previous application data')
+                safety = self._create_library_backup_unlocked(self.data_dir / 'backups' / ('SmartSort_before_import_' + token[:12] + '.zip'), cancel_event)
+                with self._connect() as old, self._runtime_sqlite(recovery / 'before.db') as saved:
+                    old.backup(saved, pages=128, progress=lambda *_: _cancelled(cancel_event))
+                _atomic_json(recovery / ('before-' + CATEGORIES_FILE), self.categories)
+                _atomic_json(recovery / 'before-preferences.json', self.get_preferences())
+                _cancelled(cancel_event)
+                _atomic_json(marker, dict(token=token, created=time.time()))
+                preferences = dict(details['preferences'])
+                preferences['strict_offline'] = self.strict_offline
+                try:
+                    with self._runtime_sqlite(recovery / 'incoming' / 'embeddings.db', readonly=True) as old, self._connect() as live:
+                        old.backup(live)
+                    _atomic_json(self.categories_path, details['categories'])
+                    _atomic_json(self.preferences_path, preferences)
+                    self.categories = dict(details['categories'])
+                    self._initialize_database()
+                    with self._connect() as db:
+                        self._archive_runtime_actions(db)
+                    for name, spec in FACE_MODELS.items():
+                        staged = recovery / 'incoming' / 'models' / name
+                        target = self.data_dir / 'models' / name
+                        if staged.is_file() and not target.exists():
+                            target.parent.mkdir(exist_ok=True)
+                            shutil.copyfile(staged, target)
+                    _atomic_json(self.data_dir / 'migration_v1_5_1.json', dict(source=str(source), created=time.time(), version=VERSION))
+                    marker.unlink()
+                except Exception:
+                    self._restore_import_recovery()
+                    self.categories = self.load_categories()
+                    self._initialize_database()
+                    raise
+                self._text_cache = self._concept_cache = None
+                self._dynamic_concepts_cache = None
+                self._album_cover_cache = {}
+                self._rename_previews = self._restore_previews = {}
+                self._legacy_previews = self._relocation_previews = {}
+                self._face_detector = self._face_recognizer = self._cv = None
+                self._category_previews = {}
+                self._after_metadata_restore()
+                if progress_callback:
+                    progress_callback(3, 3, 'Previous library metadata imported')
+                return dict(imported=True, backup_path=safety['path'], output_folder=self.default_output(),
+                            warnings=['Previous data files and photo originals were preserved.',
+                                      'Old Undo history was retired; current photo files were not moved.'])
+            finally:
+                if recovery.exists() and not marker.exists():
+                    shutil.rmtree(recovery)
+
+    def _relocation_rows(self, db, root):
+        rows = db.execute('SELECT relative_path,file_hash FROM output_files WHERE output_root=? ORDER BY relative_path',
+                          (self._output_key(root),)).fetchall()
+        if sum(self._visible_relative(row[0]) for row in rows) > MAX_SCAN_IMAGES or len(rows) > MAX_SCAN_IMAGES * 3:
+            raise ValueError('Library relocation supports up to 5,000 visible photos and their retained recovery files.')
+        signature = hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()
+        return rows, signature
+
+    def preview_library_relocation(self, output_folder, new_root, cancel_event=None, progress_callback=None):
+        old = Path(output_folder).expanduser().resolve()
+        destination = Path(new_root).expanduser().resolve()
+        if old == destination or _inside(destination, old) or _inside(old, destination):
+            raise ValueError('Choose a separate new library location outside the old library.')
+        if not destination.is_dir() or Path(new_root).is_symlink():
+            raise ValueError('First move or copy the complete photo library to an existing real folder, then select it here.')
+        with self._exclusive(), self._connect() as db:
+            self._check_runtime_restore_ready()
+            if db.execute('SELECT 1 FROM output_files WHERE output_root=? LIMIT 1', (self._output_key(destination),)).fetchone():
+                raise ValueError('The new folder already has separately tracked library data. Choose a new destination.')
+            rows, signature = self._relocation_rows(db, old)
+            if not rows:
+                raise ValueError('The current library has no tracked photographs to relocate.')
+            verified = []
+            for index, (relative, digest) in enumerate(rows):
+                _cancelled(cancel_event)
+                path = self._safe_tracked_path(destination, relative)
+                if path is None or self.get_file_hash(path, cancel_event) != digest:
+                    raise ValueError(f'The new folder is missing or has changed this library file: {relative}')
+                verified.append((relative, digest, self._fingerprint(path)))
+                if progress_callback:
+                    progress_callback(index + 1, len(rows), 'Verifying copied library photos and recovery files')
+            token = uuid.uuid4().hex
+            self._relocation_previews = {token: dict(old=str(old), new=str(destination), created=time.monotonic(), signature=signature, files=verified)}
+            return dict(token=token, old_root=str(old), new_root=str(destination),
+                        photos_verified=sum(self._visible_relative(row[0]) for row in rows),
+                        recovery_verified=sum(not self._visible_relative(row[0]) for row in rows),
+                        warnings=['Only metadata is rebound. Photo files are not moved or deleted by this action.',
+                                  'The entire library, including recovery files, must already be at the new location.',
+                                  'Previous Undo history is retired; originals at any other locations remain unchanged.'])
+
+    def relocate_library(self, token, cancel_event=None, progress_callback=None):
+        plan = self._relocation_previews.get(str(token))
+        if not plan or time.monotonic() - plan['created'] > 600:
+            raise ValueError('This relocation preview expired. Verify the destination again.')
+        old, new = Path(plan['old']), Path(plan['new'])
+        marker = self.data_dir / 'library_relocation_pending.json'
+        preferences = self.get_preferences()
+        with self._exclusive():
+            self._check_runtime_restore_ready()
+            with self._connect() as db:
+                rows, signature = self._relocation_rows(db, old)
+                if signature != plan['signature']:
+                    raise ValueError('The source library changed since the preview. Verify it again.')
+                for index, (relative, digest, stamp) in enumerate(plan['files']):
+                    _cancelled(cancel_event)
+                    path = self._safe_tracked_path(new, relative)
+                    if path is None or self._fingerprint(path) != stamp or self.get_file_hash(path, cancel_event) != digest:
+                        raise ValueError('The destination changed since the preview. Verify it again.')
+                    if progress_callback:
+                        progress_callback(index + 1, len(rows), 'Confirming the new library location')
+            safety = self._create_library_backup_unlocked(self.data_dir / 'backups' / ('SmartSort_before_relocation_' + uuid.uuid4().hex[:12] + '.zip'), cancel_event)
+            _cancelled(cancel_event)
+            _atomic_json(marker, dict(token=str(token), old=str(old), new=str(new)))
+            try:
+                with self._connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
+                        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                            raise ValueError('Unexpected library table name.')
+                        columns = {r[1] for r in db.execute('PRAGMA table_info("' + name + '")')}
+                        if 'output_root' in columns:
+                            db.execute('UPDATE "' + name + '" SET output_root=? WHERE output_root=?',
+                                       (self._output_key(new), self._output_key(old)))
+                    self._archive_runtime_actions(db, self._output_key(new))
+                    db.execute('INSERT OR REPLACE INTO runtime_metadata VALUES(?,?)', ('last_relocation', str(token)))
+                    changed = dict(preferences, output_folder=str(new))
+                    _atomic_json(self.preferences_path, changed)
+                marker.unlink()
+            except Exception:
+                # The SQLite context has already rolled back; recover preference
+                # location from its durable commit token if commit did succeed.
+                self._recover_relocation_preferences()
+                raise
+            self._album_cover_cache = {}
+            self._rename_previews = self._restore_previews = self._relocation_previews = {}
+            self._category_previews = {}
+            self._after_metadata_restore()
+            with self._connect() as db:
+                self._log_activity(db, new, 'relocate', 'Changed the library location; photo files stayed intact', dict(count=len(rows)))
+            return dict(relocated=True, output_folder=str(new), photos_unchanged=True, backup_path=safety['path'],
+                        warnings=['Previous Undo history was retired. Source-photo paths outside this library were not changed.'])
+
+    def _recover_relocation_preferences(self):
+        marker = self.data_dir / 'library_relocation_pending.json'
+        if not marker.is_file():
+            return False
+        payload = json.loads(marker.read_text(encoding='utf-8'))
+        with self._connect() as db:
+            committed = db.execute('SELECT value FROM runtime_metadata WHERE key=?', ('last_relocation',)).fetchone()
+        destination = payload['new'] if committed and committed[0] == payload['token'] else payload['old']
+        changed = self.get_preferences()
+        changed['output_folder'] = destination
+        _atomic_json(self.preferences_path, changed)
+        marker.unlink()
+        return True
+
+    def _finish_runtime_setup(self):
+        recovered = self._restore_import_recovery()
+        if recovered:
+            self.categories = self.load_categories()
+            self._initialize_database()
+            self._runtime_notices.append('Recovered the previous metadata after an interrupted legacy import.')
+        if self._recover_relocation_preferences():
+            self._runtime_notices.append('Recovered the selected library location after an interrupted update.')
+        self.startup_warnings.extend(getattr(self, '_runtime_notices', []))
+
+
+class PeopleDiscoveryFeatures:
+    """Face-aware organization without inferring an identity from a visual cluster."""
+
+    FACE_PRESENCE_RECIPE = 'yunet2023mar-sface2021dec-rgb1600-min32-v1'
+    AUTO_FACE_DISCOVERY_LIMIT = 24
+
+    def _initialize_people_discovery(self, db):
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS face_presence (
+                file_hash TEXT NOT NULL, recipe TEXT NOT NULL, face_count INTEGER NOT NULL,
+                checked_at REAL NOT NULL, PRIMARY KEY(file_hash,recipe));
+        ''')
+
+    def format_support(self):
+        return dict(avif=AVIF_AVAILABLE, heif=HEIF_AVAILABLE,
+                    extensions=list(VALID_EXTENSIONS))
+
+    def _save_face_presence(self, db, digest, count):
+        db.execute('INSERT OR REPLACE INTO face_presence VALUES(?,?,?,?)',
+                   (digest, self.FACE_PRESENCE_RECIPE, max(0, int(count)), time.time()))
+
+    def get_discovery_people_hints(self, output_folder):
+        """A cheap cached summary. Faces present does not mean one shared identity."""
+        output = Path(output_folder).expanduser().resolve()
+        groups = self.get_discovered_clusters(output)
+        with self._connect() as db:
+            tracked = {r['path']: r['file_hash'] for r in self._visible_records(db, output)}
+            counts = dict(db.execute('SELECT file_hash,face_count FROM face_presence WHERE recipe=?',
+                                      (self.FACE_PRESENCE_RECIPE,)))
+        result = {}
+        for group, paths in groups.items():
+            known = [counts[tracked[path]] for path in paths if path in tracked and tracked[path] in counts]
+            positive = sum(count > 0 for count in known)
+            kind = ('people' if positive and positive / len(known) >= .6 else
+                    'mixed' if positive else 'unknown')
+            result[group] = dict(checked=len(known), photos_with_faces=positive,
+                face_count=sum(known), total=len(paths), kind=kind, errors=[],
+                identity_confirmed=False)
+        return result
+
+    def _discovery_face_candidates(self, db, output, group=None):
+        groups = self.get_discovered_clusters(output)
+        if group is not None and group not in groups:
+            raise ValueError('This discovery is no longer available. Refresh and choose again.')
+        tracked = {r['path']: r for r in self._visible_records(db, output)}
+        seen, candidates = set(), []
+        selected_groups = {group: groups[group]} if group is not None else groups
+        batches = []
+        for name, paths in selected_groups.items():
+            records = [tracked[path] for path in paths if path in tracked]
+            if group is None and name != UNCATEGORIZED and len(records) > 3:
+                # Existing CLIP embeddings choose varied representatives without
+                # running a model simply to inspect a discovery card.
+                embedded = [(row, self._cached_embedding(db, row['file_hash'])) for row in records]
+                usable = [(row, vector) for row, vector in embedded if vector is not None]
+                if len(usable) > 3:
+                    matrix = np.asarray([v for _, v in usable], dtype=np.float32)
+                    centre = matrix.mean(axis=0)
+                    centre /= max(float(np.linalg.norm(centre)), 1e-8)
+                    chosen = [int(np.argmax(matrix @ centre))]
+                    while len(chosen) < 3:
+                        nearest = (matrix @ matrix[chosen].T).max(axis=1)
+                        nearest[chosen] = 2.0
+                        chosen.append(int(np.argmin(nearest)))
+                    records = [usable[i][0] for i in chosen]
+                else:
+                    records = records[:3]
+            if group is None and name == UNCATEGORIZED:
+                batches.extend([[row] for row in records])
+            else:
+                batches.append(records)
+        # Visit each group's first representative before its second and third.
+        for index in range(max((len(batch) for batch in batches), default=0)):
+            for batch in batches:
+                if index >= len(batch):
+                    continue
+                row = batch[index]
+                if row['file_hash'] not in seen:
+                    seen.add(row['file_hash'])
+                    candidates.append(row)
+        return candidates
+
+    def _analyze_discovery_people(self, output, group=None, event=None, progress=None, budget=None):
+        report = dict(face_photos_checked=0, face_cache_hits=0, photos_with_faces=0,
+                      face_count=0, face_remaining=0, errors=[], cancelled=False)
+        groups = self.get_discovered_clusters(output)
+        if sum(map(len, groups.values())) > MAX_SCAN_IMAGES:
+            raise ValueError('Face discovery supports up to 5,000 discovery photos.')
+        maximum = MAX_SCAN_IMAGES if budget is None else max(0, min(int(budget), MAX_SCAN_IMAGES))
+        with self._connect() as db:
+            records = self._discovery_face_candidates(db, output, group)
+            pending = []
+            for row in records:
+                count = db.execute('SELECT face_count FROM face_presence WHERE file_hash=? AND recipe=?',
+                                    (row['file_hash'], self.FACE_PRESENCE_RECIPE)).fetchone()
+                if count is None:
+                    pending.append(row)
+                else:
+                    report['face_cache_hits'] += 1
+                    report['photos_with_faces'] += count[0] > 0
+                    report['face_count'] += count[0]
+            report['face_remaining'] = len(pending)
+            if not pending or maximum == 0:
+                return report
+            try:
+                _cancelled(event)
+                if progress:
+                    progress(0, min(len(pending), maximum), 'Checking discoveries for faces')
+                # Model absence is reported once and does not affect copied files.
+                self._ensure_face_models(event)
+                for index, row in enumerate(pending[:maximum]):
+                    _cancelled(event)
+                    try:
+                        before = self._fingerprint(row['path'])
+                        if self.get_file_hash(row['path'], event) != row['file_hash']:
+                            raise OSError('The photo changed. Rescan it before checking its faces.')
+                        faces = self._extract_faces(row['path'], event)
+                        if self._fingerprint(row['path']) != before or self.get_file_hash(row['path'], event) != row['file_hash']:
+                            raise OSError('The photo changed during face analysis; no result was saved.')
+                        self._save_face_presence(db, row['file_hash'], len(faces))
+                        db.commit()
+                        report['face_photos_checked'] += 1
+                        report['photos_with_faces'] += bool(faces)
+                        report['face_count'] += len(faces)
+                    except ScanCancelled:
+                        raise
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        report['errors'].append(dict(path=row['path'], stage='face discovery', error=str(exc)))
+                    if progress:
+                        progress(index + 1, min(len(pending), maximum), 'Face evidence saved; identities need your confirmation')
+            except ScanCancelled:
+                report['cancelled'] = True
+            except Exception as exc:
+                report['errors'].append(dict(path='', stage='face discovery', error=str(exc)))
+            report['face_remaining'] = max(0, len(pending) - report['face_photos_checked'])
+        return report
+
+    def analyze_discovery_people(self, output_folder, group=None, cancel_event=None, progress_callback=None):
+        output = self.validate_paths([], output_folder)
+        with self._exclusive():
+            return self._analyze_discovery_people(output, group, cancel_event, progress_callback)
+
+    def _safe_discovery_people(self, output, event=None, progress=None, budget=None):
+        """Optional face hints may fail without invalidating completed photo copies."""
+        try:
+            return self._analyze_discovery_people(output, event=event, progress=progress, budget=budget)
+        except ScanCancelled:
+            return dict(cancelled=True, errors=[])
+        except Exception as exc:
+            self.logger.warning('Optional discovery face analysis could not finish: %s', exc)
+            return dict(cancelled=False, errors=[dict(path='', stage='face discovery', error=str(exc))])
+
+    def _union_person_records(self, db, output, records, member_id, event=None, progress=None):
+        key = self._output_key(output)
+        if not db.execute('SELECT 1 FROM family_members WHERE id=?', (member_id,)).fetchone():
+            raise ValueError('This person is no longer registered.')
+        previous, matches = {}, {}
+        records = list({r['file_hash']: r for r in records}.values())
+        report = dict(updated=0, errors=[], cancelled=False)
+        try:
+            for index, row in enumerate(records):
+                _cancelled(event)
+                digest = row['file_hash']
+                if self.get_file_hash(row['path'], event) != digest:
+                    report['errors'].append(dict(path=row['path'], error='The photograph changed. Refresh and retry.'))
+                    continue
+                manual = self._manual_people(db, output, digest)
+                old_matches = [dict(member_id=r[0], score=float(r[1])) for r in db.execute(
+                    'SELECT member_id,score FROM family_matches WHERE output_root=? AND file_hash=?', (key, digest))]
+                current = set(manual if manual is not None else [r['member_id'] for r in old_matches])
+                if manual is None or member_id not in current:
+                    previous[digest] = manual
+                    matches[digest] = old_matches
+                    current.add(member_id)
+                    db.execute('INSERT OR REPLACE INTO photo_people_overrides VALUES(?,?,?,?)',
+                               (key, digest, json.dumps(sorted(current)), time.time()))
+                    db.execute('INSERT OR REPLACE INTO family_matches VALUES(?,?,?,?)', (key, digest, member_id, 1.0))
+                    report['updated'] += 1
+                if progress:
+                    progress(index + 1, len(records), 'Adding reviewed photos to this person')
+        except ScanCancelled:
+            report['cancelled'] = True
+        finally:
+            # One transaction covers metadata and its Undo journal, even if a
+            # cancellable multi-photo selection finishes only partly.
+            if previous:
+                self._record_action(db, output, 'people', dict(previous=previous, matches=matches,
+                                    label=f'Add {len(previous)} reviewed photo(s) to a person'))
+        return report
+
+    def add_photos_to_person(self, output_folder, paths, member_id, cancel_event=None, progress_callback=None):
+        output = self.validate_paths([], output_folder)
+        with self._exclusive(), self._connect() as db:
+            records = self._management_records(db, output, paths, cancel_event)
+            return self._union_person_records(db, output, records, str(member_id), cancel_event, progress_callback)
+
+    def associate_approved_references(self, output_folder, member_id, reference_hashes):
+        """Only explicitly approved reference photos gain a tag, not their whole group."""
+        hashes = set(reference_hashes)
+        if len(hashes) > MAX_FAMILY_REFERENCES or any(not isinstance(d, str) or not re.fullmatch('[0-9a-f]{64}', d) for d in hashes):
+            raise ValueError('Reference evidence changed. Review the selected faces again.')
+        output = self.validate_paths([], output_folder)
+        with self._exclusive(), self._connect() as db:
+            approved = {r[0] for r in db.execute('SELECT file_hash FROM family_references WHERE member_id=?', (member_id,))}
+            if not hashes <= approved:
+                raise ValueError('Save the approved references before associating their photographs.')
+            records = [r for r in self._visible_records(db, output) if r['file_hash'] in hashes]
+            return self._union_person_records(db, output, records, str(member_id))
+
+    @staticmethod
+    def _match_family_faces(faces, profiles, threshold=FACE_THRESHOLD, margin=FACE_MARGIN):
+        """Require two supporting references; two-photo profiles use stricter gates.
+
+        The small extra margin is an engineering precaution, not a calibrated
+        accuracy estimate. More references never bypass the competing-ID check.
+        """
+        recognized = {}
+        for face in faces:
+            feature = ImageSorterEngine._validate_face_feature(face['feature'] if isinstance(face, dict) else face)
+            candidates = []
+            for profile in profiles:
+                refs = np.asarray(profile['features'], dtype=np.float32)
+                if len(refs) < MIN_FAMILY_REFERENCES:
+                    continue
+                scores = np.sort(refs @ feature)
+                best, second = float(scores[-1]), float(scores[-2])
+                candidates.append(((best + second) / 2, second, str(profile['id']), len(refs)))
+            candidates.sort(reverse=True)
+            if not candidates:
+                continue
+            score, second, member_id, references = candidates[0]
+            runner_up = candidates[1][0] if len(candidates) > 1 else -1.0
+            effective = min(.95, float(threshold) + (.04 if references == 2 else 0.0))
+            second_min = effective - (.04 if references == 2 else .08)
+            gap = float(margin) + (.02 if references == 2 else 0.0)
+            if score >= effective and second >= second_min and score - runner_up >= gap:
+                recognized[member_id] = max(recognized.get(member_id, -1.0), score)
+        return [dict(member_id=k, score=round(float(v), 6)) for k, v in sorted(recognized.items())]
+
+    @staticmethod
+    def _family_signature(profiles, threshold):
+        h = hashlib.sha256(f'SFace2021dec|YuNet2023mar|1600px|min32|two-ref-v2|{threshold:.6f}|{FACE_MARGIN}'.encode())
+        for profile in profiles:
+            h.update(profile['id'].encode())
+            h.update(np.asarray(profile['features'], dtype='<f4').tobytes())
+        return h.hexdigest()
+
+
+class CategoryManagementFeatures:
+    """Category definitions and safe, journaled changes to managed output copies."""
+
+    def _initialize_category_management(self, db):
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS category_ui (
+                output_root TEXT NOT NULL, name TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(output_root,name));
+            CREATE TABLE IF NOT EXISTS category_settings (
+                output_root TEXT PRIMARY KEY, hide_empty INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS category_ops (
+                run_id TEXT PRIMARY KEY, output_root TEXT NOT NULL, phase TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS category_moves (
+                run_id TEXT NOT NULL, ordinal INTEGER NOT NULL, output_root TEXT NOT NULL,
+                old_relative TEXT NOT NULL, new_relative TEXT NOT NULL, file_hash TEXT NOT NULL,
+                state TEXT NOT NULL, PRIMARY KEY(run_id,ordinal));
+        ''')
+        self._refresh_category_recovery_notice(db)
+
+    def _refresh_category_recovery_notice(self, db):
+        pending = db.execute("SELECT COUNT(*) FROM category_ops WHERE phase NOT IN ('complete','restored')").fetchone()[0]
+        notice = 'An interrupted category change has recovery information. Select its library and use Undo before restoring metadata.'
+        if pending:
+            if notice not in self.startup_warnings:
+                self.startup_warnings.append(notice)
+        else:
+            self.startup_warnings[:] = [value for value in self.startup_warnings if value != notice]
+
+    def _check_category_restore_ready(self):
+        with self._connect() as db:
+            pending = db.execute("SELECT 1 FROM category_ops WHERE phase NOT IN ('complete','restored') LIMIT 1").fetchone()
+        if pending:
+            raise ValueError('Use Undo to finish recovery of the interrupted category change before restoring metadata.')
+
+    @staticmethod
+    def _regular_category_name(raw):
+        value = sanitize_name(raw)
+        if value.casefold() in {'family', 'others'}:
+            raise ValueError('People and Others are built-in views. Manage an ordinary album instead.')
+        return value
+
+    def _category_paths(self, output, name, strict=False):
+        directory = self._subdirectory(output, [name])
+        if not directory.exists():
+            return []
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError('The category location is not an ordinary folder.')
+        paths, extra = [], []
+        for path in sorted(directory.iterdir(), key=lambda p: (p.name.casefold(), p.name)):
+            if path.is_file() and not path.is_symlink() and path.suffix.lower() in VALID_EXTENSIONS:
+                paths.append(str(path))
+            else:
+                extra.append(path.name)
+        if strict and extra:
+            raise ValueError('This category contains subfolders or non-photo files. Move those items separately '
+                             'before renaming, merging, or deleting the category. No files have been changed.')
+        if len(paths) > MAX_SCAN_IMAGES:
+            raise ValueError(f'Category changes support at most {MAX_SCAN_IMAGES:,} photos at a time.')
+        return paths
+
+    def category_state(self, output_folder):
+        output = Path(output_folder).expanduser().resolve()
+        names = set(self.categories)
+        for name in self.get_output_categories(output):
+            try:
+                if self._regular_category_name(name) == name:
+                    names.add(name)
+            except ValueError:
+                continue
+        with self._connect() as db:
+            pins = dict(db.execute('SELECT name,pinned FROM category_ui WHERE output_root=?',
+                                   (self._output_key(output),)))
+            row = db.execute('SELECT hide_empty FROM category_settings WHERE output_root=?',
+                             (self._output_key(output),)).fetchone()
+        items = []
+        for name in names:
+            try:
+                count = len(self._category_paths(output, name))
+                error = ''
+            except (ValueError, OSError) as exc:
+                count, error = 0, str(exc)
+            items.append(dict(name=name, description=self.categories.get(name, ''), count=count,
+                              pinned=bool(pins.get(name)), is_default=name in DEFAULT_CATEGORIES,
+                              is_registered=name in self.categories, error=error))
+        return dict(categories=sorted(items, key=lambda r: (not r['pinned'], r['name'].casefold())),
+                    hide_empty=bool(row[0]) if row else False)
+
+    def set_category_preferences(self, output_folder, name=None, pinned=None, hide_empty=None):
+        output = self.validate_paths([], output_folder)
+        if pinned is not None and type(pinned) is not bool:
+            raise ValueError('Pinned must be true or false.')
+        if hide_empty is not None and type(hide_empty) is not bool:
+            raise ValueError('Hide empty must be true or false.')
+        with self._exclusive(), self._connect() as db:
+            key = self._output_key(output)
+            if pinned is not None:
+                clean = self._regular_category_name(name)
+                if clean not in self.categories and not self._subdirectory(output, [clean]).is_dir():
+                    raise ValueError('This category is no longer available.')
+                old = db.execute('SELECT pinned FROM category_ui WHERE output_root=? AND name=?', (key, clean)).fetchone()
+                previous = bool(old[0]) if old else False
+                if previous != pinned:
+                    db.execute('INSERT OR REPLACE INTO category_ui VALUES(?,?,?)', (key, clean, int(pinned)))
+                    self._record_action(db, output, 'category_change', dict(mode='pin', name=clean,
+                        previous=previous, desired=pinned, label=('Pin ' if pinned else 'Unpin ') + clean.replace('_', ' ')))
+            if hide_empty is not None:
+                db.execute('INSERT OR REPLACE INTO category_settings VALUES(?,?)', (key, int(hide_empty)))
+            db.commit()
+        return self.category_state(output)
+
+    @staticmethod
+    def _category_signature(categories):
+        return hashlib.sha256(json.dumps(categories, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def _category_learning_rows(db, names):
+        result = []
+        for name in sorted(set(names)):
+            result.extend([list(row) for row in db.execute(
+                'SELECT model_key,file_hash,category,label,created FROM category_examples WHERE category=? '
+                'ORDER BY model_key,file_hash,category', (name,))])
+        return result
+
+    @staticmethod
+    def _category_row_signature(rows):
+        return hashlib.sha256(json.dumps(sorted(rows), ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
+
+    def _category_auto_targets(self, db, records, excluded, event=None, progress=None):
+        names, matrix = self.get_text_embeddings() if len(self.categories) > (excluded in self.categories) else ([], [])
+        kept = [index for index, name in enumerate(names) if name != excluded]
+        names = [names[index] for index in kept]
+        matrix = np.asarray(matrix, dtype=np.float32)[kept] if kept else np.empty((0, 0), dtype=np.float32)
+        raw = self.get_preferences().get('advanced_settings', {})
+        threshold = float(raw.get('threshold', .25)) if isinstance(raw, dict) else .25
+        if not np.isfinite(threshold) or not -1 <= threshold <= 1:
+            threshold = .25
+        targets = []
+        for index, record in enumerate(records):
+            _cancelled(event)
+            target = 'Others'
+            if names:
+                vector = self._cached_embedding(db, record['file_hash'])
+                if vector is None:
+                    self.load_model(self.device_preference)
+                    vector = self.get_image_embedding(record['path'])
+                    if self.get_file_hash(record['path'], event) != record['file_hash']:
+                        raise OSError('A photo changed while preparing automatic reorganization.')
+                    self._save_embedding(db, record['file_hash'], vector)
+                scores = self._category_scores(vector, names, matrix)
+                best = int(np.argmax(scores))
+                if float(scores[best]) >= threshold:
+                    target = names[best]
+            targets.append(target)
+            if progress:
+                progress(index + 1, len(records), 'Previewing destinations without moving photos')
+        return targets
+
+    def preview_category_change(self, output_folder, operation, name='', options=None,
+                                cancel_event=None, progress_callback=None):
+        output = self.validate_paths([], output_folder)
+        if operation not in ('create', 'edit', 'rename', 'merge', 'delete', 'reset_defaults'):
+            raise ValueError('Choose a supported category action.')
+        if options is not None and not isinstance(options, dict):
+            raise ValueError('Category options must be an object.')
+        options = dict(options or {})
+        clean = '' if operation == 'reset_defaults' else self._regular_category_name(name)
+        description = options.get('description')
+        if description is not None:
+            if not isinstance(description, str) or len(description) > 2000:
+                raise ValueError('Use a category description of at most 2,000 characters.')
+            description = description.strip()
+        with self._exclusive(), self._connect() as db:
+            _cancelled(cancel_event)
+            known = clean in self.categories
+            source_dir = self._subdirectory(output, [clean]) if clean else None
+            if operation not in ('create', 'reset_defaults') and not known and not source_dir.is_dir():
+                raise ValueError('This category is no longer available.')
+            target = ''
+            after = dict(self.categories)
+            if operation == 'create':
+                if known:
+                    raise ValueError('That category already exists. Use Edit description or choose another name.')
+                after[clean] = description or clean.replace('_', ' ')
+            elif operation == 'edit':
+                after[clean] = description or clean.replace('_', ' ')
+            elif operation == 'rename':
+                target = self._regular_category_name(options.get('new_name', ''))
+                if target == clean:
+                    raise ValueError('Enter a different category name.')
+                if any(self._name_key(n) == self._name_key(target) for n in self.categories):
+                    raise ValueError('That category already exists. Use Merge categories to combine them.')
+                for entry in output.iterdir() if output.is_dir() else []:
+                    if self._name_key(entry.name) == self._name_key(target):
+                        raise ValueError('The proposed destination folder already exists. Use another name or Merge.')
+                after[target] = description or after.pop(clean, '') or target.replace('_', ' ')
+                after.pop(clean, None)
+            elif operation == 'merge':
+                target = self._regular_category_name(options.get('target', ''))
+                if target == clean or target not in self.categories:
+                    raise ValueError('Choose another existing category as the merge destination.')
+                after.pop(clean, None)
+            elif operation == 'delete':
+                disposition = options.get('disposition', 'others')
+                if disposition not in ('others', 'category', 'auto'):
+                    raise ValueError('Choose Others, another category, or automatic reorganization.')
+                if disposition == 'category':
+                    target = self._regular_category_name(options.get('target', ''))
+                    if target == clean or target not in self.categories:
+                        raise ValueError('Choose another existing category for these photographs.')
+                elif disposition == 'others':
+                    target = 'Others'
+                after.pop(clean, None)
+            else:
+                for default, value in DEFAULT_CATEGORIES.items():
+                    after.setdefault(default, value)
+            destructive = operation in ('rename', 'merge', 'delete')
+            paths = self._category_paths(output, clean, strict=destructive) if clean else []
+            records = self._management_records(db, output, paths, cancel_event) if paths else []
+            if destructive:
+                if operation == 'delete' and options.get('disposition') == 'auto':
+                    targets = self._category_auto_targets(db, records, clean, cancel_event, progress_callback)
+                else:
+                    targets = [target] * len(records)
+            else:
+                targets = []
+            occupied, moves = {}, []
+            for ordinal, (record, destination_name) in enumerate(zip(records, targets)):
+                directory = self._subdirectory(output, [destination_name])
+                if directory.exists() and not directory.is_dir():
+                    raise ValueError('An automatic destination is occupied by a non-folder file.')
+                if destination_name not in occupied:
+                    occupied[destination_name] = {self._name_key(p.name) for p in directory.iterdir()} if directory.is_dir() else set()
+                filename = Path(record['path']).name
+                stem, ext = Path(filename).stem, Path(filename).suffix
+                candidate, counter = filename, 1
+                while self._name_key(candidate) in occupied[destination_name]:
+                    candidate = f'{stem}_{counter}{ext}'
+                    counter += 1
+                occupied[destination_name].add(self._name_key(candidate))
+                moves.append(dict(old_relative=record['relative'], new_relative=f'{destination_name}/{candidate}',
+                                  file_hash=record['file_hash'], fingerprint=record['fingerprint']))
+            touched = sorted({key for key in set(self.categories) | set(after)
+                              if self.categories.get(key) != after.get(key)})
+            # Merge/delete may change examples even for an unregistered folder.
+            if destructive:
+                touched = sorted(set(touched) | {clean} | ({target} if target and target != 'Others' else set()))
+            now = time.monotonic()
+            plans = {key: value for key, value in getattr(self, '_category_previews', {}).items()
+                     if now - value['created'] <= 600}
+            while len(plans) >= 8:
+                plans.pop(next(iter(plans)))
+            token = uuid.uuid4().hex
+            plan = dict(output=self._output_key(output), created=now, operation=operation, name=clean,
+                        target=target, options=options, categories_signature=self._category_signature(self.categories),
+                        categories_after=after, touched=touched, records=records, moves=moves,
+                        source_existed=bool(source_dir and source_dir.is_dir()),
+                        new_directories=sorted({Path(m['new_relative']).parts[0] for m in moves
+                                                if not (output / Path(m['new_relative']).parts[0]).exists()}
+                                               | ({target} if operation == 'rename' and source_dir.is_dir() else set())))
+            plans[token] = plan
+            self._category_previews = plans
+            by_destination = {}
+            for move in moves:
+                key = Path(move['new_relative']).parts[0]
+                by_destination[key] = by_destination.get(key, 0) + 1
+            warnings = ['Category definitions and learned category examples are shared by this app. '
+                        'Only photo files in the selected library will be moved; other libraries stay in place.']
+            if operation == 'reset_defaults':
+                warnings.append('Only missing default categories are restored. Existing descriptions are preserved.')
+            if operation == 'delete' and options.get('disposition') == 'auto':
+                warnings.append('Automatic destinations exclude the deleted category. Uncertain photos stay in Others; people tags are preserved.')
+            return dict(token=token, operation=operation, name=clean, target=target, count=len(records),
+                        changed=bool(touched or moves), destinations=by_destination, warnings=warnings,
+                        added_defaults=[k for k in after if k not in self.categories] if operation == 'reset_defaults' else [],
+                        items=[dict(path=r['path'], name=Path(r['path']).name) for r in records])
+
+    def _category_metadata_payload(self, db, output, plan, run_id):
+        touched = plan['touched']
+        before = self._category_learning_rows(db, touched)
+        operation, source, target = plan['operation'], plan['name'], plan['target']
+        rows = {}
+        for row in before:
+            current = list(row)
+            if current[2] == source and operation in ('rename', 'merge', 'delete'):
+                if operation == 'delete' and target in ('', 'Others'):
+                    continue
+                current[2] = target
+            key = tuple(current[:3])
+            if key in rows:
+                current[3] = max(int(rows[key][3]), int(current[3]))
+                current[4] = max(float(rows[key][4]), float(current[4]))
+            rows[key] = current
+        key = self._output_key(output)
+        covers = [list(row) for row in db.execute('SELECT output_root,album_key,relative_path,file_hash,updated '
+                                                  'FROM album_covers WHERE output_root=?', (key,))
+                  if row[1] in {'category:' + n for n in touched}]
+        pins = [list(row) for row in db.execute('SELECT output_root,name,pinned FROM category_ui WHERE output_root=?', (key,))
+                if row[1] in touched]
+        return dict(run_id=run_id, operation=operation, name=source, target=target, touched=touched,
+                    before_defs={k: self.categories.get(k) for k in touched},
+                    after_defs={k: plan['categories_after'].get(k) for k in touched},
+                    learning_before=before, learning_after=list(rows.values()), covers_before=covers,
+                    pins_before=pins, source_existed=plan['source_existed'], new_directories=plan['new_directories'],
+                    label={'create':'Create category', 'edit':'Edit category description', 'rename':'Rename category',
+                           'merge':'Merge categories', 'delete':'Delete category', 'reset_defaults':'Restore missing default categories'}[operation]
+                          + (': ' + source.replace('_', ' ') if source else ''))
+
+    def _set_category_learning(self, db, names, rows):
+        for name in names:
+            db.execute('DELETE FROM category_examples WHERE category=?', (name,))
+        db.executemany('INSERT OR REPLACE INTO category_examples VALUES(?,?,?,?,?)', rows)
+        self._learned_vectors_cache = None
+
+    def _commit_category_metadata(self, db, output, plan, payload):
+        run_id, key = payload['run_id'], self._output_key(output)
+        db.execute('UPDATE category_ops SET phase=? WHERE run_id=?', ('metadata_started', run_id))
+        db.commit()
+        try:
+            self._write_categories(plan['categories_after'])
+            self._set_category_learning(db, payload['touched'], payload['learning_after'])
+            operation, source, target = plan['operation'], plan['name'], plan['target']
+            if operation in ('rename', 'merge', 'delete'):
+                source_pin = db.execute('SELECT pinned FROM category_ui WHERE output_root=? AND name=?', (key, source)).fetchone()
+                db.execute('DELETE FROM category_ui WHERE output_root=? AND name=?', (key, source))
+                if target and target != 'Others' and source_pin and source_pin[0]:
+                    db.execute('INSERT OR REPLACE INTO category_ui VALUES(?,?,?)', (key, target, 1))
+                old_cover = db.execute('SELECT relative_path,file_hash,updated FROM album_covers WHERE output_root=? AND album_key=?',
+                                       (key, 'category:' + source)).fetchone()
+                db.execute('DELETE FROM album_covers WHERE output_root=? AND album_key=?', (key, 'category:' + source))
+                if target and target != 'Others' and old_cover:
+                    db.execute('INSERT OR IGNORE INTO album_covers VALUES(?,?,?,?,?)', (key, 'category:' + target, *old_cover))
+            db.execute('DELETE FROM cluster_names WHERE output_root=?', (key,))
+            self._text_cache = self._dynamic_concepts_cache = None
+            self._album_cover_cache = {}
+            db.execute('UPDATE category_ops SET phase=? WHERE run_id=?', ('complete', run_id))
+            db.commit()
+        except BaseException:
+            # JSON uses atomic replacement; SQL is all-or-nothing. The durable
+            # metadata_started phase accepts either JSON version during Undo.
+            db.rollback()
+            self._learned_vectors_cache = None
+            raise
+
+    def apply_category_change(self, output_folder, token, cancel_event=None, progress_callback=None):
+        output = self.validate_paths([], output_folder)
+        plan = getattr(self, '_category_previews', {}).get(str(token))
+        if plan is None or plan['output'] != self._output_key(output) or time.monotonic() - plan['created'] > 600:
+            raise ValueError('This category preview expired. Preview the change again.')
+        report = dict(changed=0, moved=0, errors=[], cancelled=False, undo_available=False, completed=False)
+        with self._exclusive(), self._connect() as db:
+            _cancelled(cancel_event)
+            if self._category_signature(self.categories) != plan['categories_signature']:
+                raise ValueError('Category definitions changed since the preview. Preview again.')
+            for name in plan['new_directories']:
+                if (output / name).exists():
+                    raise ValueError('A planned destination folder appeared after the preview. Preview again.')
+            if plan['name']:
+                current = self._category_paths(output, plan['name'], strict=plan['operation'] in ('rename', 'merge', 'delete'))
+                if set(current) != {r['path'] for r in plan['records']}:
+                    raise ValueError('The category contents changed since the preview. Preview again.')
+            for record in plan['records']:
+                _cancelled(cancel_event)
+                path = self._safe_tracked_path(output, record['relative'])
+                if (path is None or self._fingerprint(path) != record['fingerprint']
+                        or self.get_file_hash(path, cancel_event) != record['file_hash']):
+                    raise ValueError('A photo changed since the preview. Preview again.')
+            for move in plan['moves']:
+                dest = output / move['new_relative']
+                directory = self._subdirectory(output, list(Path(move['new_relative']).parts[:-1]))
+                if directory.is_dir() and any(self._name_key(p.name) == self._name_key(dest.name) for p in directory.iterdir()):
+                    raise ValueError('A planned filename became occupied. Preview the category change again.')
+            self._category_previews.pop(str(token), None)
+            if not plan['touched'] and not plan['moves']:
+                report['completed'] = True
+                return report
+            run_id = uuid.uuid4().hex
+            payload = self._category_metadata_payload(db, output, plan, run_id)
+            self._record_action(db, output, 'category_change', payload)
+            db.execute('INSERT INTO category_ops VALUES(?,?,?)', (run_id, self._output_key(output), 'moving'))
+            for ordinal, move in enumerate(plan['moves']):
+                db.execute('INSERT INTO category_moves VALUES(?,?,?,?,?,?,?)',
+                           (run_id, ordinal, self._output_key(output), move['old_relative'], move['new_relative'], move['file_hash'], 'planned'))
+            db.commit()
+            report['undo_available'] = True
+            try:
+                for index, move in enumerate(plan['moves']):
+                    _cancelled(cancel_event)
+                    self._rename_entry(db, output, output / move['old_relative'], output / move['new_relative'],
+                                       move['file_hash'], run_id, cancel_event)
+                    db.execute('UPDATE category_moves SET state=? WHERE run_id=? AND ordinal=?', ('moved', run_id, index))
+                    db.commit()
+                    report['moved'] += 1
+                    if progress_callback:
+                        progress_callback(index + 1, len(plan['moves']), 'Updating category photo locations')
+                _cancelled(cancel_event)
+                if plan['operation'] in ('rename', 'merge', 'delete'):
+                    directory = self._subdirectory(output, [plan['name']])
+                    if directory.is_dir():
+                        _retry_io(lambda: directory.rmdir(), cancel_event)
+                    if plan['operation'] == 'rename' and plan['source_existed'] and not plan['moves']:
+                        _retry_io(lambda: self._subdirectory(output, [plan['target']]).mkdir(), cancel_event)
+                self._commit_category_metadata(db, output, plan, payload)
+                report['changed'], report['completed'] = 1, True
+            except ScanCancelled:
+                db.rollback()
+                report['cancelled'] = True
+            except Exception as exc:
+                db.rollback()
+                report['errors'].append(dict(path=plan['name'], error=str(exc)))
+                self.logger.warning('Category change stopped; its journal can restore completed work: %s', exc)
+            if not report['completed']:
+                report['warnings'] = ['The category change did not finish. Completed file moves are retained and can be restored with Undo.']
+            self._refresh_category_recovery_notice(db)
+        return report
+
+    def _update_category_move_journal(self, db, output, old_rel, new_rel, digest):
+        db.execute('UPDATE category_moves SET state=? WHERE output_root=? AND old_relative=? '
+                   'AND new_relative=? AND file_hash=? AND state=?',
+                   ('moved', self._output_key(output), old_rel, new_rel, digest, 'planned'))
+
+    def _undo_category_change(self, db, output, payload, event=None):
+        key = self._output_key(output)
+        if payload.get('mode') == 'pin':
+            name = self._regular_category_name(payload['name'])
+            current = db.execute('SELECT pinned FROM category_ui WHERE output_root=? AND name=?', (key, name)).fetchone()
+            current_value = bool(current[0]) if current else False
+            if current_value != bool(payload['desired']):
+                # Avoid overwriting a later preference changed from another window.
+                if current_value != bool(payload['previous']):
+                    raise ValueError('This category pin was changed again. Refresh before Undo.')
+            db.execute('INSERT OR REPLACE INTO category_ui VALUES(?,?,?)', (key, name, int(bool(payload['previous']))))
+            return dict(errors=[])
+        run_id = str(payload.get('run_id', ''))
+        if not re.fullmatch(r'[0-9a-f]{32}', run_id):
+            raise ValueError('This saved category action is invalid.')
+        state = db.execute('SELECT phase FROM category_ops WHERE run_id=? AND output_root=?', (run_id, key)).fetchone()
+        if state is None:
+            raise ValueError('The category recovery record is missing.')
+        touched = payload['touched']
+        observed = {name: self.categories.get(name) for name in touched}
+        allowed = [payload['before_defs']] if state[0] == 'moving' else [payload['before_defs'], payload['after_defs']]
+        if observed not in allowed:
+            raise ValueError('One of these categories was edited in another library. Undo that later category edit first.')
+        current_learning = self._category_row_signature(self._category_learning_rows(db, touched))
+        allowed_learning = {self._category_row_signature(payload['learning_before'])}
+        if state[0] != 'moving':
+            allowed_learning.add(self._category_row_signature(payload['learning_after']))
+        if current_learning not in allowed_learning:
+            raise ValueError('Approved examples for these categories changed afterward. Undo those newer changes first.')
+        # An interrupted Undo is itself a pending file operation. Persist this
+        # before the first reverse move so metadata restore cannot erase it.
+        db.execute('UPDATE category_ops SET phase=? WHERE run_id=?', ('undo_moving', run_id))
+        db.commit()
+        self._refresh_category_recovery_notice(db)
+        rows = db.execute('SELECT ordinal,old_relative,new_relative,file_hash,state FROM category_moves '
+                          'WHERE run_id=? AND output_root=? ORDER BY ordinal DESC', (run_id, key)).fetchall()
+        errors = []
+        for ordinal, old_rel, new_rel, digest, moved_state in rows:
+            _cancelled(event)
+            try:
+                for relative in (old_rel, new_rel):
+                    parts = Path(relative).parts
+                    if (Path(relative).is_absolute() or len(parts) != 2 or not self._visible_relative(relative)
+                            or any(p in ('.', '..') for p in parts)):
+                        raise ValueError('Invalid saved category photo location.')
+                self._clear_rename_reservation(output, old_rel, run_id)
+                self._clear_rename_reservation(output, new_rel, run_id)
+                old = self._exact_managed_path(output, old_rel)
+                new = self._exact_managed_path(output, new_rel)
+                if old is not None:
+                    if self.get_file_hash(old, event) != digest:
+                        raise OSError('The original output name is occupied by another image; Undo will not overwrite it.')
+                    if new is not None:
+                        raise OSError('Both previous and new output copies exist. Move the extra file aside before Undo.')
+                    self._move_tracking(db, output, output / new_rel, old, digest)
+                else:
+                    if new is None or self.get_file_hash(new, event) != digest:
+                        raise OSError('The moved photo is missing or changed. Restore it before Undo.')
+                    self._rename_entry(db, output, new, output / old_rel, digest, run_id, event)
+                db.execute('UPDATE category_moves SET state=? WHERE run_id=? AND ordinal=?', ('restored', run_id, ordinal))
+                db.commit()
+            except (OSError, ValueError, sqlite3.DatabaseError) as exc:
+                db.rollback()
+                errors.append(dict(path=new_rel, error=str(exc)))
+        if errors:
+            return dict(errors=errors)
+        _cancelled(event)
+        restored = dict(self.categories)
+        for name, value in payload['before_defs'].items():
+            if value is None:
+                restored.pop(name, None)
+            else:
+                restored[name] = value
+        # Set recovery phase before JSON replacement so an interrupted metadata
+        # restoration accepts either the before or after state on the next Undo.
+        db.execute('UPDATE category_ops SET phase=? WHERE run_id=?', ('undo_metadata', run_id))
+        db.commit()
+        try:
+            self._write_categories(restored)
+            self._set_category_learning(db, touched, payload['learning_before'])
+            for name in touched:
+                db.execute('DELETE FROM category_ui WHERE output_root=? AND name=?', (key, name))
+                db.execute('DELETE FROM album_covers WHERE output_root=? AND album_key=?', (key, 'category:' + name))
+            db.executemany('INSERT OR REPLACE INTO category_ui VALUES(?,?,?)', payload['pins_before'])
+            db.executemany('INSERT OR REPLACE INTO album_covers VALUES(?,?,?,?,?)', payload['covers_before'])
+            if payload['source_existed'] and payload.get('name'):
+                self._subdirectory(output, [payload['name']]).mkdir(exist_ok=True)
+            for name in payload.get('new_directories', []):
+                try:
+                    self._subdirectory(output, [name]).rmdir()
+                except OSError:
+                    pass
+            self._text_cache = self._learned_vectors_cache = self._dynamic_concepts_cache = None
+            self._album_cover_cache = {}
+            db.execute('DELETE FROM cluster_names WHERE output_root=?', (key,))
+            db.execute('UPDATE category_ops SET phase=? WHERE run_id=?', ('restored', run_id))
+            self._refresh_category_recovery_notice(db)
+        except BaseException:
+            db.rollback()
+            self._learned_vectors_cache = None
+            raise
+        return dict(errors=[])
+
+    def export_category(self, output_folder, name, destination, cancel_event=None, progress_callback=None):
+        clean = self._regular_category_name(name)
+        output = self.validate_paths([], output_folder)
+        paths = self._category_paths(output, clean)
+        if not paths:
+            raise ValueError('This category has no visible photographs to export.')
+        return self.export_photos(output, paths, destination, cancel_event=cancel_event,
+                                  progress_callback=progress_callback)
+
+# END V1_5_1 FEATURES
+
+class ImageSorterEngine(OfflineFeatures, PeopleDiscoveryFeatures, CategoryManagementFeatures, VisualIntelligenceFeatures, PhotoManagementFeatures, EngineFeatures):
     def __init__(self, model_name="ViT-B-32", pretrained="laion2b_s34b_b79k",
-                 data_dir=None, device="auto", batch_size=16):
-        self.data_dir = Path(data_dir or Path(__file__).resolve().parent).resolve()
+                 data_dir=None, device="auto", batch_size=16, resource_dir=None, offline=None):
+        self._setup_runtime(data_dir, resource_dir=resource_dir, offline=offline)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.data_dir / "sorter.log"
         self.cache_path = self.data_dir / "embeddings.db"
@@ -2715,7 +4296,9 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
             self.categories = self.load_categories()
             self._backup_v13_database()
             self._backup_v14_database()
+            self._backup_v15_database()
             self._initialize_database()
+            self._finish_runtime_setup()
         except Exception:
             self.close()
             raise
@@ -2794,6 +4377,9 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
                 self._initialize_v14_database(db)
                 self._initialize_photo_management_database(db)
                 self._initialize_visual_database(db)
+                self._initialize_people_discovery(db)
+                self._initialize_category_management(db)
+                self._initialize_offline_database(db)
         except sqlite3.DatabaseError as exc:
             raise RuntimeError(
                 f"Cannot open the cache/index at {self.cache_path}. Close other sorter windows. "
@@ -2829,6 +4415,18 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
             with sqlite3.connect(str(backup)) as destination:
                 source.backup(destination)
 
+    def _backup_v15_database(self):
+        if not self.cache_path.is_file():
+            return
+        backup = self.data_dir / 'embeddings.pre_v1_5_1.db'
+        if backup.exists():
+            return
+        with closing(sqlite3.connect(str(self.cache_path), timeout=15)) as source:
+            if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_presence'").fetchone():
+                return
+            with closing(sqlite3.connect(str(backup))) as destination:
+                source.backup(destination)
+
     def get_preferences(self):
         with self._preferences_lock:
             try:
@@ -2841,10 +4439,28 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         if not isinstance(preferences, dict):
             raise ValueError('Settings must be a dictionary.')
         allowed = {'theme', 'density', 'inspector_open', 'timeline', 'sort', 'output_folder',
-                   'advanced_settings', 'onboarding_complete'}
+                   'advanced_settings', 'onboarding_complete', 'sidebar_mode', 'sidebar_width',
+                   'inspector_width', 'collapsed_sections', 'focus_mode', 'hide_empty_categories',
+                   'pinned_categories', 'strict_offline', 'defaults_choice', 'categories_onboarded'}
         updated = self.get_preferences()
         for key, value in preferences.items():
             if key in allowed:
+                if key == 'sidebar_mode' and value not in ('expanded', 'compact', 'hidden'):
+                    raise ValueError('Choose an expanded, compact, or hidden sidebar.')
+                if key in ('sidebar_width', 'inspector_width'):
+                    low, high = (170, 360) if key == 'sidebar_width' else (220, 440)
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+                        raise ValueError('Panel width must be a finite number.')
+                    value = max(low, min(high, int(value)))
+                if key in ('focus_mode', 'hide_empty_categories', 'strict_offline', 'categories_onboarded') and type(value) is not bool:
+                    raise ValueError('This setting must be true or false.')
+                if key == 'collapsed_sections':
+                    if not isinstance(value, dict) or any(k not in ('people', 'albums', 'discoveries') or type(v) is not bool for k, v in value.items()):
+                        raise ValueError('Invalid navigation section state.')
+                if key == 'pinned_categories':
+                    if not isinstance(value, list) or len(value) > 500 or any(not isinstance(v, str) for v in value):
+                        raise ValueError('Invalid pinned categories.')
+                    value = list(dict.fromkeys(value))
                 updated[key] = value
         # Bound data written by the UI bridge and reject non-JSON values.
         encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
@@ -2869,7 +4485,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
 
     def load_categories(self):
         if not self.categories_path.exists():
-            categories = dict(DEFAULT_CATEGORIES)
+            categories = {}
             _atomic_json(self.categories_path, categories)
             return categories
         try:
@@ -2916,7 +4532,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
             self._run_warnings.append(message)
             self.logger.warning(message)
 
-    def load_model(self, device=None):
+    def _legacy_load_model(self, device=None):
         requested = device or self.device_preference
         if requested not in ("auto", "cpu", "cuda"):
             raise ValueError("Device must be auto, cpu or cuda.")
@@ -3989,9 +5605,9 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
                 return stats
             profiles = self._family_profiles() if family_enabled else []
             if profiles:
-                progress('Loading family face models; first use may download about 39 MB')
+                progress('Loading face models')
                 self._ensure_face_models(cancel_event)
-            progress('Loading the image model; first use may download pretrained weights')
+            progress('Loading the image model')
             self.load_model(device)
             _cancelled(cancel_event)
             names, text_matrix = self.get_text_embeddings()
@@ -4051,14 +5667,12 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
                     except Exception as exc:
                         # A bad face in one file must not stop semantic sorting of the rest.
                         error(item['path'], 'face recognition', exc)
-                    if matches:
-                        return save_copy(item, [FAMILY_FOLDER], matches)
                     if names:
                         scores = self._category_scores(item['embedding'], names, text_matrix)
                         best = int(np.argmax(scores))
                         if float(scores[best]) >= confidence_threshold:
-                            return save_copy(item, [names[best]], [])
-                    return save_copy(item, ['Others'], [], is_other=True)
+                            return save_copy(item, [names[best]], matches)
+                    return save_copy(item, ['Others'], matches, is_other=True)
 
                 offset = 0
                 while offset < len(paths):
@@ -4222,6 +5836,17 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
                     stats.setdefault('caption_errors', []).append(dict(path='', stage='caption analysis', error=str(exc)))
                     self._warn(f'Additional description analysis could not finish; copied photographs are preserved. {exc}')
                     self.logger.exception('Optional caption analysis failed')
+            if new_other_paths:
+                extra = self._safe_discovery_people(output, event=cancel_event,
+                    progress=lambda done, total, message: progress(f'{message} ({done}/{total})'),
+                    budget=self.AUTO_FACE_DISCOVERY_LIMIT)
+                for name in ('face_photos_checked', 'face_cache_hits', 'face_remaining'):
+                    stats[name] = int(extra.get(name, 0))
+                stats['face_discovery_errors'] = extra.get('errors', [])
+                if extra.get('cancelled'):
+                    raise ScanCancelled()
+                if extra.get('errors'):
+                    self._warn('Some discovery faces could not be checked. Sorted photographs are preserved; see Details.')
             if stats['duplicates_pending']:
                 self._warn(f"{stats['duplicates_pending']} extra exact duplicate(s) await Keep one / Keep both in Duplicates.")
         except ScanCancelled:
@@ -4459,6 +6084,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         db.execute('UPDATE input_occurrences SET relative_path=? WHERE output_root=? AND relative_path=?',
                    (new, key, old))
         self._relocate_management_metadata(db, output, old, new, digest)
+        self._update_category_move_journal(db, output, old, new, digest)
         db.commit()
 
     def get_duplicate_groups(self, output_folder):
@@ -4545,7 +6171,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         finally:
             self._run_lock.release()
 
-    def _ensure_face_models(self, event=None):
+    def _legacy_ensure_face_models(self, event=None):
         """Fetch exact, checksum-verified weights. No photograph is uploaded."""
         if self._face_recognizer is not None:
             return
@@ -4667,7 +6293,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         results = []
         with self._exclusive():
             if progress_callback:
-                progress_callback(0, len(paths), 'Loading face models; first use downloads about 39 MB')
+                progress_callback(0, len(paths), 'Loading face models')
             self._ensure_face_models(cancel_event)
             for i, path in enumerate(paths):
                 _cancelled(cancel_event)
@@ -4743,7 +6369,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
                 existing = {r[0] for r in db.execute('SELECT file_hash FROM family_references WHERE member_id=?', (member_id,))}
             count = len(existing | prepared.keys())
             if count < MIN_FAMILY_REFERENCES:
-                raise ValueError('Choose at least 3 different reference photographs; 7–9 are recommended.')
+                raise ValueError('Choose at least 2 different reference photographs. Add more varied references later for better coverage.')
             if count > MAX_FAMILY_REFERENCES:
                 raise ValueError(f'A profile can hold up to {MAX_FAMILY_REFERENCES} reference photographs.')
             if any(r[0] != member_id and r[1].casefold() == name.casefold()
@@ -4806,7 +6432,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         return profiles
 
     @staticmethod
-    def _match_family_faces(faces, profiles, threshold=FACE_THRESHOLD, margin=FACE_MARGIN):
+    def _legacy_match_family_faces(faces, profiles, threshold=FACE_THRESHOLD, margin=FACE_MARGIN):
         """Require support from two examples and a clear gap to another identity."""
         recognized = {}
         for face in faces:
@@ -4829,7 +6455,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         return [dict(member_id=k, score=round(float(v), 6)) for k, v in sorted(recognized.items())]
 
     @staticmethod
-    def _family_signature(profiles, threshold):
+    def _legacy_family_signature(profiles, threshold):
         h = hashlib.sha256(f'SFace2021dec|YuNet2023mar|1600px|min32|{threshold:.6f}|{FACE_MARGIN}'.encode())
         for profile in profiles:
             h.update(profile['id'].encode())
@@ -4849,6 +6475,8 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
                 if isinstance(saved, list) and all(isinstance(v, dict) and v.get('member_id') in allowed
                                                    and isinstance(v.get('score'), (float, int))
                                                    and np.isfinite(v['score']) for v in saved):
+                    self._save_face_presence(db, digest, int(row[1]))
+                    db.commit()
                     return saved, int(row[1])
             except (ValueError, TypeError, KeyError):
                 pass
@@ -4858,6 +6486,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         faces = self._extract_faces(path, event)
         if self._fingerprint(path) != stamp or self.get_file_hash(path, event) != digest:
             raise OSError('Image changed during face checking; no face result was cached.')
+        self._save_face_presence(db, digest, len(faces))
         matches = self._match_family_faces(faces, profiles, threshold)
         db.execute('INSERT OR REPLACE INTO family_checks VALUES(?,?,?,?)',
                    (digest, signature, json.dumps(matches), len(faces)))
@@ -4905,7 +6534,7 @@ class ImageSorterEngine(VisualIntelligenceFeatures, PhotoManagementFeatures, Eng
         with self._exclusive():
             profiles = self._family_profiles()
             if not profiles:
-                raise ValueError('Add an active family profile with at least 3 references first.')
+                raise ValueError('Add an active person with at least 2 approved references first.')
             files = []
             for category in self.get_output_categories(output):
                 if category != 'Others':
